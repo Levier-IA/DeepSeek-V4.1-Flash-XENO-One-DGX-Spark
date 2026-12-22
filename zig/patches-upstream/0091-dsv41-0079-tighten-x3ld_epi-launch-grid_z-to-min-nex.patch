@@ -1,0 +1,62 @@
+From da9b8952ad5432ee98c96ebd5de36c173deff57f Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 14:06:44 +0200
+Subject: [PATCH 091/102] dsv41(0079): tighten x3ld_epi launch grid_z to
+ min(nexp, E, (slots-1)*R+1)
+
+---
+ zig/src/cuda/exl3_block_exl3.zig             | 17 ++++++++++++++++-
+ zig/src/platform/environment_dsv41_rules.zig |  1 +
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 9e5ecb02..f8e3e0bf 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -340,15 +340,30 @@ pub const Ops = struct {
+         try go(o.f.ld[if (probe == 3) 1 else 0][c.cfg][c.range].?, o.s, .{ g.nexp, g.N / (16 * nt), g.mats * g.SK * mt }, 128, 0, pdl, &a);
+     }
+ 
++    var x3ld_gridz_cached: ?bool = null;
++
++    fn x3ldGridZTight() bool {
++        if (x3ld_gridz_cached) |v| return v;
++        const v = @import("sys").environment.read(bool, "TF_DSV41_X3LD_GRIDZ", true) catch true;
++        x3ld_gridz_cached = v;
++        return v;
++    }
++
+     /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`) or down_combine (`dn` / `dnb`) in its tail.
+     pub fn x3ldEpi(o: Ops, g: Grouped, kind: EpiKind, pd: u32, epi: Epi) !void {
+         const c = try x3ldEpiCheck(g, kind, pd);
+         if (epi.ticket == 0 or epi.pick == 0) return error.Shape;
+         const mt = (g.maxm + 15) / 16;
++        // 0079: Single shared expert bounds live distinct experts to (slots - 1) * R + 1 (6R+1 backbone, 3R+1 DSpark).
++        const R = g.P / g.slots;
++        const grid_z: usize = if (x3ldGridZTight() and epi.E > 0 and g.slots > 1)
++            @min(g.nexp, @min(@as(usize, @intCast(epi.E)), (g.slots - 1) * R + 1))
++        else
++            g.nexp;
+         var a: cuda.Args = .{};
+         g.add(&a);
+         a.add(epi);
+-        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.N / 128, g.mats * g.SK * mt, g.nexp }, 128, 0, false, &a);
++        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.N / 128, g.mats * g.SK * mt, grid_z }, 128, 0, false, &a);
+     }
+ 
+     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 358766c5..067514a2 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -163,6 +163,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_GM_V3_FIXED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0077 direct fixed-width x3gm3 GU1 K2=5/6 specialization without 7-width switch; default 1)" },
+     .{ .name = "TF_DSV41_L20_ID_CAND", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0078 L20 identity candidates for ctx <= 16,384 + exact bounded topk_b mode 4; default 1)" },
++    .{ .name = "TF_DSV41_X3LD_GRIDZ", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0079 tighten x3ld_epi launch grid_z from 7R to min(nexp, E, (slots-1)*R+1); default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+

@@ -1,0 +1,52 @@
+{
+  "mode": "XNT1 mode 3 (v7e4)",
+  "total_raw_bytes": 2761147512,
+  "total_xnt_bytes": 1913563787,
+  "total_saved_bytes": 847583725,
+  "ratio": 0.6930320740502328,
+  "total_mismatches": 0,
+  "shards": [
+    {
+      "shard": "native.safetensors",
+      "xnt": "native.safetensors.xnt",
+      "raw_bytes": 1642295120,
+      "xnt_bytes": 1143238909,
+      "saved_bytes": 499056211,
+      "ratio": 0.6961226974844813,
+      "tensors": 542,
+      "bf16_compressed": 49,
+      "raw_stored": 493,
+      "mismatches": 0,
+      "pack_s": 6.047,
+      "verify_s": 2.293
+    },
+    {
+      "shard": "vision.safetensors",
+      "xnt": "vision.safetensors.xnt",
+      "raw_bytes": 970631352,
+      "xnt_bytes": 644192608,
+      "saved_bytes": 326438744,
+      "ratio": 0.6636841131008511,
+      "tensors": 309,
+      "bf16_compressed": 131,
+      "raw_stored": 178,
+      "mismatches": 0,
+      "pack_s": 2.369,
+      "verify_s": 1.446
+    },
+    {
+      "shard": "mtp-native.safetensors",
+      "xnt": "mtp-native.safetensors.xnt",
+      "raw_bytes": 148221040,
+      "xnt_bytes": 126132270,
+      "saved_bytes": 22088770,
+      "ratio": 0.8509741262104219,
+      "tensors": 44,
+      "bf16_compressed": 1,
+      "raw_stored": 43,
+      "mismatches": 0,
+      "pack_s": 0.281,
+      "verify_s": 0.168
+    }
+  ]
+}

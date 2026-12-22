@@ -1,0 +1,47 @@
+diff --git a/zig/kernels/cuda/exl3_block/x3gm2.cuh b/zig/kernels/cuda/exl3_block/x3gm2.cuh
+--- a/zig/kernels/cuda/exl3_block/x3gm2.cuh
++++ b/zig/kernels/cuda/exl3_block/x3gm2.cuh
+@@ -195,8 +195,8 @@
+ }
+ 
+ // The widths a v2 launch dispatches and, per width, the ring depth (cut where it would cost a second CTA an SM)
+-#define GM2_WIDTHS(X) X(3) X(4) X(5) X(6) X(7) X(8) X(10)
+-constexpr int GM2_NWIDTHS = 7;
++#define GM2_WIDTHS(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10)
++constexpr int GM2_NWIDTHS = 8;
+ template <int MATS, int XM, int K2, int MTL, int NG, int KS, int NSA, int NGR>
+ struct Ring2 {
+     static constexpr bool fits2(int n) {
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -34,7 +34,7 @@
+ pub const kt: i64 = 32; // csa2.attn.KT
+ pub const router_chunk: i64 = 2048; // router_gemv.CHUNK: rows a route launch
+ pub const gm_bm: i64 = 64; // x3gm: members a pass of the gate/up (cfg 1) and down (cfg 0) tiles below 3,072 rows
+-pub const gm_widths: u32 = 7; // x3gm.MAX_WIDTHS: the ticket's down half starts there
++pub const gm_widths: u32 = 8; // x3gm.MAX_WIDTHS: the ticket's down half starts there
+ const index_budget: i64 = 256 << 20; // TF_DSV41_INDEX_BUDGET_MIB's default: block.Options.index_budget is the run's
+ pub const dtopk_rows: i64 = 64; // dtopk.MAX_ROWS: windows up to this many rows select with attn_cuda's top-k (backend._dt)
+ const overlap_min: i64 = 256; // TF_DSV41_PF_OVERLAP: min rows a piece (smaller GEMMs cost more than they hide)
+diff --git a/zig/src/families/deepseek_v41/gm2pf.zig b/zig/src/families/deepseek_v41/gm2pf.zig
+--- a/zig/src/families/deepseek_v41/gm2pf.zig
++++ b/zig/src/families/deepseek_v41/gm2pf.zig
+@@ -10,7 +10,7 @@ const Arg = calls.Arg;
+ const Mode = knob_types.GmMode;
+ 
+ /// x3gm.MAX_WIDTHS: the ticket's down half starts there
+-pub const max_widths: i64 = 7;
++pub const max_widths: i64 = 8;
+ /// x3gm.BM: members a pass of gm2_kernel's tiles (V2_GU 0 / 1, V2_DN 0)
+ pub const bm: i64 = 64;
+ /// x3gm.tuned2(shx False) without TF_DSV41_GM_CFG
+@@ -27,7 +27,7 @@ fn gu2On(e: *const E, r: Routed) bool {
+ }
+ pub const cfg_dn: i64 = 0;
+ /// x3gm.K2S: the widths gm2_kernel dispatches (x3gm.supported refuses a block with any other)
+-pub const k2s: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10);
++pub const k2s: u32 = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10);
+ 
+ pub const Get = *const fn ([]const u8) ?[]const u8;
+ 

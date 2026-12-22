@@ -1,0 +1,92 @@
+From: Single-Spark Memory Optimization <local@spark7>
+Subject: [PATCH 0084] dsv41: alias mutually exclusive L.ix.stream and L.ix.scores (+64 MiB GPU RAM)
+
+Streamed top-k (L.ix.stream) and materialized score selection (L.ix.scores)
+are mutually exclusive execution paths in block_prefill_select.zig. Bind
+both roles to one shared region sized to max(L.ix.stream, L.ix.scores),
+reclaiming 64 MiB of permanent GPU RAM with zero behavioral change.
+
+---
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index cedff028..0d4778a3 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -161,13 +161,41 @@ pub const Runner = struct {
+ 
+     /// Allocates every role of `plan`: persistent roles one buffer each (but external ones), the rest one zeroed arena.
+     /// When `r.carve` (TF_CUDA_CARVEOUT=1) has spare space after KV placement, large buffers are placed there first.
++    /// Mutually exclusive index scratch pairs (L.ix.stream / L.ix.scores) share one region sized to max(a, b).
+     pub fn bind(r: *Runner, plan: *const buffers.Plan) !void {
++        const alias_pairs = [_][2][]const u8{
++            .{ "L.ix.stream", "L.ix.scores" },
++            .{ "L.pf.ix.stream", "L.pf.ix.scores" },
++        };
++        var active_alias: [alias_pairs.len]bool = .{ false, false };
++        for (alias_pairs, 0..) |pair, i| {
++            if (plan.sizes.contains(pair[0]) and plan.sizes.contains(pair[1]) and
++                !r.addrs.contains(pair[0]) and !r.addrs.contains(pair[1]))
++            {
++                active_alias[i] = true;
++            }
++        }
++        const AliasHelper = struct {
++            fn isSkipped(k: []const u8, active: [alias_pairs.len]bool) bool {
++                for (alias_pairs, active) |pair, on| if (on and std.mem.eql(u8, k, pair[0])) return true;
++                return false;
++            }
++            fn effSize(p: *const buffers.Plan, k: []const u8, v: u64, active: [alias_pairs.len]bool) u64 {
++                for (alias_pairs, active) |pair, on| {
++                    if (on and std.mem.eql(u8, k, pair[1])) return @max(v, p.sizes.get(pair[0]).?);
++                }
++                return v;
++            }
++        };
++
+         var carved_bytes: u64 = 0;
+         if (r.carve) |c| {
+             const Item = struct { key: []const u8, size: u64, persistent: bool };
+             var cands: std.ArrayList(Item) = .empty;
+             defer cands.deinit(r.gpa);
+-            for (plan.sizes.keys(), plan.sizes.values()) |k, v| {
++            for (plan.sizes.keys(), plan.sizes.values()) |k, raw_v| {
++                if (AliasHelper.isSkipped(k, active_alias)) continue;
++                const v = AliasHelper.effSize(plan, k, raw_v, active_alias);
+                 const pers = buffers.scopeOf(k) == .persistent;
+                 if (pers and r.addrs.contains(k)) continue;
+                 if (v < (1 << 20)) continue; // keep carveout's 64-span table for >=1 MiB buffers
+@@ -189,8 +217,10 @@ pub const Runner = struct {
+             }
+         }
+         var arena_bytes: u64 = 0;
+-        for (plan.sizes.keys(), plan.sizes.values()) |k, v| {
++        for (plan.sizes.keys(), plan.sizes.values()) |k, raw_v| {
++            if (AliasHelper.isSkipped(k, active_alias)) continue;
+             if (r.addrs.contains(k)) continue;
++            const v = AliasHelper.effSize(plan, k, raw_v, active_alias);
+             if (buffers.scopeOf(k) == .persistent) {
+                 const b = try cuda.DeviceBuffer.alloc(r.d, v);
+                 try b.fill8(0, null);
+@@ -211,12 +241,22 @@ pub const Runner = struct {
+                 break :blk ab;
+             };
+             var at: u64 = 0;
+-            for (plan.sizes.keys(), plan.sizes.values()) |k, v| {
++            for (plan.sizes.keys(), plan.sizes.values()) |k, raw_v| {
++                if (AliasHelper.isSkipped(k, active_alias)) continue;
+                 if (buffers.scopeOf(k) == .persistent or r.addrs.contains(k)) continue;
++                const v = AliasHelper.effSize(plan, k, raw_v, active_alias);
+                 try r.addrs.put(r.gpa, try r.gpa.dupe(u8, k), arena.ptr + at);
+                 at += std.mem.alignForward(u64, v, 256);
+             }
+         }
++        for (alias_pairs, active_alias) |pair, on| {
++            if (!on) continue;
++            if (r.addrs.get(pair[1])) |addr| {
++                try r.addrs.put(r.gpa, try r.gpa.dupe(u8, pair[0]), addr);
++                const saved = @min(plan.sizes.get(pair[0]).?, plan.sizes.get(pair[1]).?);
++                std.log.scoped(.dsv41).info("index scratch alias: {s} -> {s} ({d} MiB saved)", .{ pair[0], pair[1], saved >> 20 });
++            }
++        }
+         const scratch_len: usize = 64 << 20;
+         if (r.carve) |c| {
+             if (c.spans.n < cuda.carveout.Spans.max) if (try c.take(scratch_len)) |sb| {

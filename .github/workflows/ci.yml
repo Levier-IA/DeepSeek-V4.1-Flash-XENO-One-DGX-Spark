@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python3 -m pip install numpy pytest safetensors
+
+      - name: Build and test XNF8 C99 lossless FP8+UE8M0 codec
+        run: |
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -fPIC -shared xeno/core/xeno_fp8.c -o xeno/core/libxeno_fp8.so -lpthread
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Ixeno/core xeno/cli/xeno_xnf8.c xeno/core/xeno_fp8.c -o /tmp/xeno-xnf8 -lpthread
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Ixeno/core xeno/tests/test_xnf8.c xeno/core/xeno_fp8.c -o /tmp/test_xnf8 -lpthread
+          /tmp/test_xnf8
+          PYTHONPATH=xeno python3 -m pytest xeno/tests/test_xnf8_python.py -q
+
+      - name: Shell syntax check
+        run: |
+          bash -n start.sh start-xeno.sh stop.sh
+
+      - name: Python compile check
+        run: |
+          find . -name '*.py' -not -path './.git/*' -print0 | xargs -0 -r python3 -m py_compile
+
+      - name: Sidecar unit tests (CPU-only)
+        run: |
+          python3 -m pytest sidecar/tests -q
+
+      - name: Public repository sanitization check
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          bad_ext = {".npz", ".safetensors", ".xnt", ".xnf8", ".key", ".pem"}
+          pat = re.compile(r"(100\.105\.|100\.116\.|id_spark|tskey-|sparks-1|sparks-2|(?<![A-Za-z])spark-1|ghp_|hf_[A-Za-z0-9]{20,})")
+          hits = []
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if ".git" in p.parts or not p.is_file():
+                  continue
+              if p.suffix in bad_ext:
+                  hits.append(f"forbidden file: {p}")
+                  continue
+              if p.name == "ci.yml":
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8")
+              except Exception:
+                  continue
+              for i, line in enumerate(txt.splitlines(), 1):
+                  if pat.search(line):
+                      hits.append(f"{p}:{i}: {line[:120]}")
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          print("Sanitization check passed.")
+          PY

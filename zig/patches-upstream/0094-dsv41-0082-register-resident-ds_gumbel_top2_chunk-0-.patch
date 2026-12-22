@@ -1,0 +1,186 @@
+From 010376fbbafd25ebc39f388066e48a08a039cf13 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:09:31 +0200
+Subject: [PATCH 094/102] dsv41(0082): register-resident ds_gumbel_top2_chunk
+ (0 B stack) + W1 XOR swizzle in Markov kernels
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu     | 21 ++++--
+ zig/kernels/cuda/deepseek_v41/sampling.cu | 81 +++++++++++++++--------
+ 2 files changed, 67 insertions(+), 35 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 6364f9df..17f1699e 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -309,7 +309,7 @@ dsv41_ds_markov_anchor_scores(const float* __restrict__ lg, long long ld, int V,
+         if (tid == 0) s_valid[s] = ok ? 1 : 0;
+         if (ok && R_mk <= 256) {
+             const unsigned short* w1row = w1 + anc * R_mk;
+-            if (tid < R_mk) s_w1[s][tid] = __uint_as_float((unsigned int)w1row[tid] << 16);
++            if (tid < R_mk) s_w1[s][tid ^ (tid >> 3)] = __uint_as_float((unsigned int)w1row[tid] << 16);
+         }
+     }
+     __syncthreads();
+@@ -335,7 +335,10 @@ dsv41_ds_markov_anchor_scores(const float* __restrict__ lg, long long ld, int V,
+             }
+             float acc = 0.f;
+ #pragma unroll
+-            for (int q = 0; q < 8; ++q) acc += s_w1[s][br + q] * w2r[q];
++            for (int q = 0; q < 8; ++q) {
++                const int idx = br + q;
++                acc += s_w1[s][idx ^ (idx >> 3)] * w2r[q];
++            }
+             for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+             if (lane == 0) {
+                 out_scores[(long long)s * V + col] = (alpha == 1.0f && beta == 1.0f) ? (base + acc) : (alpha * base + beta * acc);
+@@ -389,7 +392,7 @@ dsv41_ds_markov_scores_full(const float* __restrict__ lg, long long ld, int V, i
+         if (tid == 0) s_valid[s] = ok ? 1 : 0;
+         if (ok && R_mk <= 256) {
+             const unsigned short* w1row = w1 + prev * R_mk;
+-            if (tid < R_mk) s_w1[s][tid] = __uint_as_float((unsigned int)w1row[tid] << 16);
++            if (tid < R_mk) s_w1[s][tid ^ (tid >> 3)] = __uint_as_float((unsigned int)w1row[tid] << 16);
+         }
+     }
+     __syncthreads();
+@@ -415,7 +418,10 @@ dsv41_ds_markov_scores_full(const float* __restrict__ lg, long long ld, int V, i
+             }
+             float acc = 0.f;
+ #pragma unroll
+-            for (int q = 0; q < 8; ++q) acc += s_w1[s][br + q] * w2r[q];
++            for (int q = 0; q < 8; ++q) {
++                const int idx = br + q;
++                acc += s_w1[s][idx ^ (idx >> 3)] * w2r[q];
++            }
+             for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+             if (lane == 0) {
+                 out_scores[(long long)s * V + col] = (alpha == 1.0f && beta == 1.0f) ? (base + acc) : (alpha * base + beta * acc);
+@@ -522,7 +528,7 @@ dsv41_ds_markov_scores_full_fp8(const float* __restrict__ lg, long long ld, int
+         if (tid == 0) s_valid[s] = ok ? 1 : 0;
+         if (ok && R_mk <= 256) {
+             const unsigned short* w1row = w1 + prev * R_mk;
+-            if (tid < R_mk) s_w1[s][tid] = __uint_as_float((unsigned int)w1row[tid] << 16);
++            if (tid < R_mk) s_w1[s][tid ^ (tid >> 3)] = __uint_as_float((unsigned int)w1row[tid] << 16);
+         }
+     }
+     __syncthreads();
+@@ -554,7 +560,10 @@ dsv41_ds_markov_scores_full_fp8(const float* __restrict__ lg, long long ld, int
+             }
+             float acc = 0.f;
+ #pragma unroll
+-            for (int q = 0; q < 8; ++q) acc += s_w1[s][br + q] * w2r[q];
++            for (int q = 0; q < 8; ++q) {
++                const int idx = br + q;
++                acc += s_w1[s][idx ^ (idx >> 3)] * w2r[q];
++            }
+             for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+             if (lane == 0) {
+                 out_scores[(long long)s * V + col] = (alpha == 1.0f && beta == 1.0f) ? (base + acc) : (alpha * base + beta * acc);
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 2ca2653b..d98fdd47 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -2675,27 +2675,40 @@ dsv41_ds_gumbel_top2_chunk(const float* __restrict__ scores, int V, int chunk, i
+             gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
+         }
+     } else if (chunk <= 8 * 256) {
++        // 0083: scalarized register-resident slots (eliminates 32 B local-memory stack frame).
+         const int nslots = (chunk + 255) / 256;
+-        float vals[8];
++        float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f, v4 = 0.f, v5 = 0.f, v6 = 0.f, v7 = 0.f;
+         unsigned int mask = 0u;
+         int topA = -1;
++        float topA_val = 0.f;
+         double maxA = neg_inf;
+-        for (int sl = 0; sl < nslots; ++sl) {
+-            const int c = c0 + tid + sl * 256;
+-            if (c < c1) {
+-                const float vf = row[c];
+-                vals[sl] = vf;
+-                mask |= (1u << sl);
+-                const double x = (double)vf / tt;
+-                if (topA < 0 || x > maxA) {
+-                    maxA = x;
+-                    topA = sl;
+-                }
+-            }
+-        }
++#define DSV41_GB_LOAD_SLOT(SL, VAR)                                     \
++        if ((SL) < nslots) {                                            \
++            const int c = c0 + tid + (SL) * 256;                        \
++            if (c < c1) {                                               \
++                const float vf = row[c];                                \
++                (VAR) = vf;                                             \
++                mask |= (1u << (SL));                                   \
++                const double x = (double)vf / tt;                       \
++                if (topA < 0 || x > maxA) {                             \
++                    maxA = x;                                           \
++                    topA = (SL);                                        \
++                    topA_val = vf;                                      \
++                }                                                       \
++            }                                                           \
++        }
++        DSV41_GB_LOAD_SLOT(0, v0);
++        DSV41_GB_LOAD_SLOT(1, v1);
++        DSV41_GB_LOAD_SLOT(2, v2);
++        DSV41_GB_LOAD_SLOT(3, v3);
++        DSV41_GB_LOAD_SLOT(4, v4);
++        DSV41_GB_LOAD_SLOT(5, v5);
++        DSV41_GB_LOAD_SLOT(6, v6);
++        DSV41_GB_LOAD_SLOT(7, v7);
++#undef DSV41_GB_LOAD_SLOT
+         if (topA >= 0) {
+             const int c = c0 + tid + topA * 256;
+-            const float vf = vals[topA];
++            const float vf = topA_val;
+             const double x = (double)vf / tt;
+             const unsigned int id = (unsigned int)(id0 + c);
+             const double sc = x - log(-log(gb_uniform(base, (unsigned long long)id)));
+@@ -2719,20 +2732,30 @@ dsv41_ds_gumbel_top2_chunk(const float* __restrict__ scores, int V, int chunk, i
+         const bool has_thresh2 = w1_h;
+         const double thresh2 = w1_sc;
+ 
+-        for (int sl = 0; sl < nslots; ++sl) {
+-            if (!(mask & (1u << sl)) || sl == topA) continue;
+-            const int c = c0 + tid + sl * 256;
+-            const float vf = vals[sl];
+-            const double x = (double)vf / tt;
+-            const unsigned int id = (unsigned int)(id0 + c);
+-            const double u = gb_uniform(base, (unsigned long long)id);
+-            const bool have_b = has_thresh2 || b1_h;
+-            const double bound2 = (has_thresh2 && b1_h) ? (b1_sc > thresh2 ? b1_sc : thresh2) : (b1_h ? b1_sc : thresh2);
+-            if (have_b && gb_beneath(bound2 - x, u, x, bound2)) continue;
+-            const double sc = x - log(-log(u));
+-            const unsigned long long k = gb_logit_key(vf, id);
+-            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
+-        }
++#define DSV41_GB_EVAL_SLOT(SL, VAR)                                                                                    \
++        if ((mask & (1u << (SL))) && (SL) != topA) {                                                                   \
++            const int c = c0 + tid + (SL) * 256;                                                                       \
++            const float vf = (VAR);                                                                                    \
++            const double x = (double)vf / tt;                                                                          \
++            const unsigned int id = (unsigned int)(id0 + c);                                                           \
++            const double u = gb_uniform(base, (unsigned long long)id);                                                 \
++            const bool have_b = has_thresh2 || b1_h;                                                                   \
++            const double bound2 = (has_thresh2 && b1_h) ? (b1_sc > thresh2 ? b1_sc : thresh2) : (b1_h ? b1_sc : thresh2); \
++            if (!(have_b && gb_beneath(bound2 - x, u, x, bound2))) {                                                   \
++                const double sc = x - log(-log(u));                                                                    \
++                const unsigned long long k = gb_logit_key(vf, id);                                                     \
++                gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);                                     \
++            }                                                                                                          \
++        }
++        DSV41_GB_EVAL_SLOT(0, v0);
++        DSV41_GB_EVAL_SLOT(1, v1);
++        DSV41_GB_EVAL_SLOT(2, v2);
++        DSV41_GB_EVAL_SLOT(3, v3);
++        DSV41_GB_EVAL_SLOT(4, v4);
++        DSV41_GB_EVAL_SLOT(5, v5);
++        DSV41_GB_EVAL_SLOT(6, v6);
++        DSV41_GB_EVAL_SLOT(7, v7);
++#undef DSV41_GB_EVAL_SLOT
+     } else {
+         for (int c = c0 + tid; c < c1; c += 256) {
+             const float vf = row[c];
+-- 
+2.43.0
+

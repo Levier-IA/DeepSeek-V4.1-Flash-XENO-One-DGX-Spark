@@ -1,0 +1,66 @@
+From 94776f173d338b8b356fedca2757c76430034416 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Thu, 17 Dec 2026 01:24:20 +0200
+Subject: [PATCH 099/102] dsv41(0088): packed cvt.rn.satfinite.e4m3x2.f32 in
+ pfdense FP8 quantization
+
+---
+ zig/kernels/cuda/exl3_block/pfdense.cuh | 28 ++++++++++++++++---------
+ 1 file changed, 18 insertions(+), 10 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index c4ea81b1..fb5d8a30 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -526,6 +526,22 @@ __device__ __forceinline__ void pfd_mma16832_e4m3(float (&d)[4], const uint32_t
+ #endif
+ }
+ 
++// Packed 4x FP32 -> E4M3 conversion via 2x cvt.rn.satfinite.e4m3x2.f32 (0-ULP bit-identical on sm_121a).
++__device__ __forceinline__ uint32_t pfd_cvt_e4m3x4(float a, float b, float c, float d) {
++#if __CUDA_ARCH__ >= 890
++    uint16_t lo, hi;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d), "f"(c));
++    return (uint32_t)lo | ((uint32_t)hi << 16);
++#else
++    const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(a, __NV_SATFINITE, __NV_E4M3);
++    const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(b, __NV_SATFINITE, __NV_E4M3);
++    const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(c, __NV_SATFINITE, __NV_E4M3);
++    const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(d, __NV_SATFINITE, __NV_E4M3);
++    return (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
++#endif
++}
++
+ // Quantize rotated FP16 xh [M, K] -> k16-permuted E4M3 x8 [M, K] + per-row FP32 scale xsc [M].
+ // 1 CTA per row, 256 threads (8 warps).
+ __device__ __forceinline__ void pfd_quant_e4m3_body(const half* __restrict__ xh, uint8_t* __restrict__ x8,
+@@ -568,11 +584,7 @@ __device__ __forceinline__ void pfd_quant_e4m3_body(const half* __restrict__ xh,
+         const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
+         const float2 f0 = __half22float2(h0);
+         const float2 f1 = __half22float2(h1);
+-        const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(f0.x * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(f0.y * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(f1.x * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(f1.y * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
++        const uint32_t p = pfd_cvt_e4m3x4(f0.x * inv_s, f0.y * inv_s, f1.x * inv_s, f1.y * inv_s);
+         const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
+         const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
+         *reinterpret_cast<uint32_t*>(orow + col) = (q & 1) ? __byte_perm(pa, pb, 0x7632) : __byte_perm(pa, pb, 0x5410);
+@@ -648,11 +660,7 @@ __device__ __forceinline__ void pfd_rot_quant_e4m3_body(const void* __restrict__
+         const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
+         const float2 f0 = __half22float2(h0);
+         const float2 f1 = __half22float2(h1);
+-        const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(f0.x * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(f0.y * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(f1.x * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(f1.y * inv_s, __NV_SATFINITE, __NV_E4M3);
+-        const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
++        const uint32_t p = pfd_cvt_e4m3x4(f0.x * inv_s, f0.y * inv_s, f1.x * inv_s, f1.y * inv_s);
+         const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
+         const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
+         *reinterpret_cast<uint32_t*>(orow + col) = (q & 1) ? __byte_perm(pa, pb, 0x7632) : __byte_perm(pa, pb, 0x5410);
+-- 
+2.43.0
+

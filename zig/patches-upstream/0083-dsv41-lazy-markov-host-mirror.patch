@@ -1,0 +1,184 @@
+From: Single-Spark Memory Optimization <local@spark7>
+Subject: [PATCH 0083] dsv41: lazy DSpark host Markov mirror (+126 MiB host RAM)
+
+Defers allocating and downloading the 126.25 MiB host RAM copies of
+dspark.markov.w1 / w2 when GPU draft device mode is active. Fetches
+them lazily for the first-8-rounds verification check or rare host
+fallback, then frees and trims glibc heap immediately after.
+
+---
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+index de78c54d..96fa64cf 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -15,6 +15,8 @@ const rows_mod = @import("dspark_rows.zig");
+ const ph = @import("phases.zig");
+ const gpu_device = @import("dspark_gpu_device.zig");
+ 
++const malloc_trim_fn = @extern(?*const fn (usize) callconv(.c) c_int, .{ .name = "malloc_trim", .linkage = .weak });
++
+ pub const Error = error{ Slots, NotAPrefix, NoWeight, CandidateWidth, BadCandidates };
+ 
+ pub const GpuPass = struct {
+@@ -83,10 +85,12 @@ pub const GpuPass = struct {
+         const k: u32 = @min(64, 128 / world);
+         const rank = cfg.dspark_markov_rank;
+         const V: usize = cfg.vocab;
+-        const w1 = try gpa.alloc(u16, V * rank);
+-        errdefer if (!assembled) gpa.free(w1);
+-        const w2 = try gpa.alloc(u16, V * rank);
+-        errdefer if (!assembled) gpa.free(w2);
++        const mode = try dsd.modeFromEnv();
++        const eager_host_markov = mode == .host or r.kernels.others(r.stream).f.ds_cands == null;
++        const w1: []u16 = if (eager_host_markov) try gpa.alloc(u16, V * rank) else &.{};
++        errdefer if (!assembled and w1.len > 0) gpa.free(w1);
++        const w2: []u16 = if (eager_host_markov) try gpa.alloc(u16, V * rank) else &.{};
++        errdefer if (!assembled and w2.len > 0) gpa.free(w2);
+         var conf: ?[]f32 = null;
+         errdefer if (!assembled) {
+             if (conf) |c| gpa.free(c);
+@@ -134,8 +138,12 @@ pub const GpuPass = struct {
+         try @import("construction.zig").attach(f, x, Drop.run);
+         registered = true;
+         errdefer @import("construction.zig").failed(f, x);
+-        try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
+-        try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
++        if (eager_host_markov) {
++            try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
++            try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
++        } else if (!quiet) {
++            std.log.scoped(.dsv41).info("dspark: lazy host markov mirror ({d} MiB deferred until host fallback/check)", .{(2 * V * rank * 2) >> 20});
++        }
+         if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
+         x.pass_calls = try emit.emitPass(x.arena.allocator(), cfg, f.widths, f.opts, n);
+         x.head = x.pass_calls.len;
+@@ -143,7 +151,6 @@ pub const GpuPass = struct {
+             x.head = i;
+         };
+         var publish_pick = false;
+-        const mode = try dsd.modeFromEnv();
+         if (mode != .host) {
+             if (r.kernels.others(r.stream).f.ds_cands == null) {
+                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
+@@ -192,8 +199,8 @@ pub const GpuPass = struct {
+         }
+         if (x.send) |*b| b.free();
+         if (x.gathered) |*b| b.free();
+-        gpa.free(x.w1);
+-        gpa.free(x.w2);
++        if (x.w1.len > 0) gpa.free(x.w1);
++        if (x.w2.len > 0) gpa.free(x.w2);
+         if (x.conf) |c| gpa.free(c);
+         gpa.free(x.h64);
+         gpa.free(x.h32);
+@@ -270,8 +277,42 @@ pub const GpuPass = struct {
+         self(p).armed = null;
+     }
+ 
++    /// Lazily download the host copies of `dspark.markov.w1`/`w2` (126 MiB) only when CPU chain code needs them.
++    pub fn ensureHostMarkov(x: *GpuPass) !void {
++        if (x.w1.len > 0 and x.w2.len > 0) return;
++        const elems: usize = @as(usize, x.f.cfg.vocab) * x.f.cfg.dspark_markov_rank;
++        const w1 = try x.gpa.alloc(u16, elems);
++        errdefer x.gpa.free(w1);
++        const w2 = try x.gpa.alloc(u16, elems);
++        errdefer x.gpa.free(w2);
++        try fetch(x.f.runner, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
++        try fetch(x.f.runner, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
++        x.w1 = w1;
++        x.w2 = w2;
++        x.markov.w1 = w1;
++        x.markov.w2 = w2;
++    }
++
++    /// Release the 126 MiB anonymous host Markov mirror and trim glibc heap once GPU chain verification/fallback finishes.
++    pub fn releaseHostMarkov(x: *GpuPass) void {
++        if (x.w1.len == 0 and x.w2.len == 0) return;
++        const bytes = (x.w1.len + x.w2.len) * 2;
++        if (x.w1.len > 0) x.gpa.free(x.w1);
++        if (x.w2.len > 0) x.gpa.free(x.w2);
++        x.w1 = &.{};
++        x.w2 = &.{};
++        x.markov.w1 = &.{};
++        x.markov.w2 = &.{};
++        if (@import("builtin").os.tag == .linux) {
++            if (malloc_trim_fn) |trim| _ = trim(0);
++        }
++        if (!quiet) std.log.scoped(.dsv41).info("dspark: released host markov mirror ({d} MiB freed)", .{bytes >> 20});
++    }
++
+     fn heads(p: *anyopaque) ?dspark.Markov {
+-        return self(p).markov;
++        const x = self(p);
++        x.ensureHostMarkov() catch return null;
++        return x.markov;
+     }
+ 
+     /// `rows`: the taps' rows (window or prompt row indices, the last `window` kept), landing at start ..; contiguous.
+@@ -394,6 +435,8 @@ pub const GpuPass = struct {
+         defer scratch.deinit();
+         const tc = ph.start(x.f.phases, .@"draft.chain");
+         defer tc.stop();
++        try x.ensureHostMarkov();
++        defer if (x.dev != null) x.releaseHostMarkov();
+         try dspark.chain(scratch.allocator(), x.markov, x.cand, x.cval, c, a.anchor, a.params, if (x.conf != null) x.hid else null, out[0].drafts, out[0].conf);
+         // trees (lanes' siblings): the gathered candidates and base logits [block][world x k]
+         if (out[0].cand) |cd| {
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 6af005bd..2f3a1bcb 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -451,7 +451,9 @@ pub const SlotPass = struct {
+     }
+ 
+     fn heads(p: *anyopaque) ?dspark.Markov {
+-        return self(p).one.markov;
++        const x = self(p);
++        x.one.ensureHostMarkov() catch return null;
++        return x.one.markov;
+     }
+ 
+     fn reset(p: *anyopaque, slot: u32) void {
+@@ -577,7 +579,9 @@ pub const SlotPass = struct {
+                 const o = out[i];
+                 const cd = x.cand[j * n * c ..][0 .. n * c];
+                 const cv = x.cval[j * n * c ..][0 .. n * c];
++                try x.one.ensureHostMarkov();
+                 try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);
++                if (x.dev != null) x.one.releaseHostMarkov();
+                 if (o.margin) |mg| @memset(mg, -1.0);
+                 if (o.emc) |em| @memset(em, .{});
+                 if (o.cand) |t| {
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 170d4061..fdb76a67 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -533,6 +533,8 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+     defer scratch.deinit();
+     const tc = ph.start(x.f.phases, .@"draft.chain");
+     defer tc.stop();
++    try x.one.ensureHostMarkov();
++    defer x.one.releaseHostMarkov();
+     // rows of the round are in sorted-slot order: the j-th sorted ask's rows at j x n
+     for (x.order[0..b.n], 0..) |i, j| {
+         const a = asks[i];
+@@ -585,6 +587,7 @@ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out:
+         try x.dev.?.unpack((g[1] - g[0]) * n, at, x.f.cfg.vocab, x.cand[at * c ..], x.cval[at * c ..], if (checking and x.one.conf != null) x.hid[at * D ..] else null);
+     };
+     if (checking) {
++        try x.one.ensureHostMarkov();
+         var scratch = std.heap.ArenaAllocator.init(x.gpa);
+         defer scratch.deinit();
+         var drafts: [64]u32 = undefined;
+@@ -601,7 +604,10 @@ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out:
+                 if (h != @as(u32, @intCast(d))) ch.differ += 1;
+             }
+         }
+-        if (ch.stats.rounds == dsd.Chain.check_rounds) ch.verdict();
++        if (ch.stats.rounds == dsd.Chain.check_rounds) {
++            ch.verdict();
++            x.one.releaseHostMarkov();
++        }
+     }
+     for (x.order[0..b.n], 0..) |i, j| {
+         const a = asks[i];

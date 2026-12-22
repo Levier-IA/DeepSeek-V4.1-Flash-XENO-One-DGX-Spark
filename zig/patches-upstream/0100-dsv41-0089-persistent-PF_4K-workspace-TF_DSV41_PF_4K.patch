@@ -1,0 +1,90 @@
+From 555c6835665bbb109d12dedb8a11280d483894d0 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Thu, 17 Dec 2026 01:24:59 +0200
+Subject: [PATCH 100/102] dsv41(0089): persistent PF_4K workspace
+ (TF_DSV41_PF_4K_KEEP) and L2-hot compact sitePieces
+
+---
+ .../families/deepseek_v41/block_prefill_mhc.zig  | 16 ++++++++++++----
+ .../families/deepseek_v41/forward_prefill_k4.zig | 15 ++++++++++++++-
+ zig/src/platform/environment_dsv41_rules.zig     |  1 +
+ 3 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index 75fc8321..68c37e38 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -94,8 +94,16 @@ pub fn sitePieces(s: *Seg, L: u32, which: []const u8, k: i64, overlapped: bool)
+     const next = try coefs(e, 1 - e.coef);
+     const b0 = try e.empty(.bf16);
+     const fnw = try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
+-    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
+-    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
++    var max_m: i64 = 0;
++    {
++        var pi: i64 = 0;
++        while (pi < k) : (pi += 1) {
++            const r = pieceAt(n, k, pi);
++            max_m = @max(max_m, r[1] - r[0]);
++        }
++    }
++    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ max_m, 4, 40, 32 });
++    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ max_m, D });
+     const g = try gathered(e, which);
+     const tap = try tapOf(e, L, which, .boundary);
+     const nw = try e.weight("L{d}.{s}", .{ L, if (std.mem.eql(u8, which, "hc_attn")) "attn_norm" else "ffn_norm" }, .f32, &.{D});
+@@ -111,8 +119,8 @@ pub fn sitePieces(s: *Seg, L: u32, which: []const u8, k: i64, overlapped: bool)
+         }
+         const xr = try rowsOf(e, x, .bf16, r[0], m, 4 * D);
+         const nx: [3]Arg = .{ try rowsOf(e, next[0], .f32, r[0], m, 4), try rowsOf(e, next[1], .f32, r[0], m, 4), try rowsOf(e, next[2], .f32, r[0], m, 16) };
+-        const pr = try e.view(part.t.role, .f32, &.{ m, 4, 40, 32 }, &.{ 4 * 40 * 32, 40 * 32, 32, 1 }, r[0] * 4 * 40 * 32 * 4);
+-        const cr = try rowsOf(e, c, .bf16, r[0], m, D);
++        const pr = try e.view(part.t.role, .f32, &.{ m, 4, 40, 32 }, &.{ 4 * 40 * 32, 40 * 32, 32, 1 }, 0);
++        const cr = try rowsOf(e, c, .bf16, 0, m, D);
+         try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
+             xr,                                                                          xr,
+             try e.view(g.t.role, .bf16, &.{ W, m, D }, &.{ n * D, D, 1 }, r[0] * D * 2), try rowsOf(e, prev[1], .f32, r[0], m, 4),
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index 8425c4fa..ed4a5a6e 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -239,10 +239,23 @@ pub fn hardFloorGiB() !f64 {
+     return @import("kv").budget.hardFloorGiB();
+ }
+ 
++/// TF_DSV41_PF_4K_KEEP=1: keep the 4K prefill workspace resident across prompts while every rank clears the floor.
++pub fn keepWorkspace() bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_PF_4K_KEEP", false) catch false;
++}
++
+ /// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
+ pub fn k4Release(f: *Forward) !void {
+-    const ws = &pf.state(f).k4ws;
++    const st = pf.state(f);
++    const ws = &st.k4ws;
+     var b = ws.buf orelse return;
++    if (keepWorkspace() and ws.ready) {
++        const floor = wsFloorGiB() catch 2.0;
++        const avail = graphs.memAvailableGiB();
++        const mine_ok = avail == null or avail.? >= floor;
++        if (st.agreement == null) st.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
++        if (try st.agreement.?.agree().all(st.agreement.?.agree().ctx, mine_ok)) return;
++    }
+     try f.runner.stream.synchronize();
+     const before = graphs.memAvailableGiB();
+     if (ws.plan) |pl| for (pl.sizes.keys()) |k| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index d500d587..cd134cd1 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -98,6 +98,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_JOIN_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TAIL_JOIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_WS_SHARE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_4K_KEEP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+-- 
+2.43.0
+

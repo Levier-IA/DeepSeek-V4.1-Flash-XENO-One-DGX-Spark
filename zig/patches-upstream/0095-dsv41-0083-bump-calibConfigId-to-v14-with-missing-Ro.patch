@@ -1,0 +1,44 @@
+From 8ae1a7e1219e622dcebb8a5f1526e7d703759dfc Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:09:32 +0200
+Subject: [PATCH 095/102] dsv41(0083): bump calibConfigId to v14 with missing
+ RoCE/index/router/calib env keys
+
+---
+ zig/src/families/deepseek_v41/serve_engine.zig | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index e3ae40ef..8a398349 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -255,7 +255,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v13-p0070\x00");
++        h.update("dsv41-calib-v14-p0083\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -338,6 +338,17 @@ pub const Served = struct {
+             "TF_DSV41_ENGRAM_KEEPALIVE_MS",
+             "TF_DSV41_BUCKET_VERIFY",
+             "TF_DSV41_SHORT_IDX_SKIP",
++            "TF_DSV41_INDEX_BOUND",
++            "TF_DSV41_L20_ID_CAND",
++            "TF_DSV41_X3LD_GRIDZ",
++            "TF_DSV41_RG_NARROW4",
++            "TF_DSV41_SAMPLED_CAL",
++            "TF_DSV41_MARGIN_CAL",
++            "TF_TP_ROCE_CPU",
++            "TF_TP_ROCE_BLOCKS",
++            "TF_TP_ROCE_FAST",
++            "TF_TP_ROCE_POLLERS",
++            "TF_TP_ROCE_STAGGER_NS",
+         };
+         const env = @import("sys").environment;
+         for (keys) |k| {
+-- 
+2.43.0
+

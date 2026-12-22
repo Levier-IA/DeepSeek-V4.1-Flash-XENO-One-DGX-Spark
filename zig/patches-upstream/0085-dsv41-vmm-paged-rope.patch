@@ -1,0 +1,632 @@
+From: Single-Spark Memory Optimization <local@spark7>
+Subject: [PATCH 0085] dsv41: VMM-backed sparse FP32 RoPE tables (+449 MiB GPU RAM)
+
+Adds TF_DSV41_PAGED_ROPE=1 (with configurable TF_DSV41_PAGED_ROPE_MIB,
+default 64 MiB = 32 x 2 MiB physical VMM chunks). Reserves the full
+513 MiB virtual ranges for s.rope.main and s.rope.comp so captured CUDA
+graphs and Triton kernels see stable addresses, while paging 2 MiB
+chunks on demand from rope.bin with bit-exact FP32 values.
+
+---
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 39603766..cc7877e9 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -233,6 +233,11 @@ pub const Batch = struct {
+         }
+         try @import("forward_prefill.zig").reservePages(f, needs[0..mix.len]);
+         try k.dev.syncTables();
++        if (f.paged_rope != null) {
++            var rgs: [16]@import("paged_rope.zig").Range = undefined;
++            for (mix, rgs[0..mix.len]) |m, *rg| rg.* = .{ .lo = m.start, .hi = m.start + m.rows };
++            try f.ensureRopeRanges(rgs[0..mix.len]);
++        }
+         pt.mark(.tables);
+         const s = b.settings;
+         const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow) };
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 440e801d..d4d87373 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -35,6 +35,7 @@ const dspark_slots = @import("dspark_slots.zig");
+ const l2pf_mod = @import("l2pf.zig");
+ const iface = @import("draft/iface.zig");
+ const cuda_stage = @import("cuda_stage.zig");
++const paged_rope_mod = @import("paged_rope.zig");
+ const stage = @import("stage_range.zig");
+ 
+ /// The files `boot` opens under TF_DSV41_ASSETS, and the refusal that names them when it is unset (serve_engine.zig).
+@@ -118,6 +119,7 @@ pub const Model = struct {
+     progress: @import("round_progress.zig").Progress,
+     /// the boot check's figures before the pool, for its measured end (kv_state.afterBoot)
+     boot_check: ?kvs.Boot = null,
++    paged_rope: ?*paged_rope_mod.PagedRope = null,
+     /// TF_CUDA_CARVEOUT=1: the display carveout the KV pool's family tensors go to first; closed after the pool
+     carve: ?*cuda.Carveout = null,
+     slot_set: ?*slots_mod.SlotSet = null,
+@@ -401,6 +403,16 @@ pub const Model = struct {
+             _ = try forms_inplace.bind(gpa, &m.runner, &m.weights, if (ws.*) |*w| &.{ &bp, w } else &.{&bp});
+         }
+         tr.plan(bp.totals());
++        const rope_want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
++        if ((try paged_rope_mod.enabled()) and m.f.opts.rope_rows > 65536) {
++            const rope_path = try std.fs.path.join(a, &.{ assets, asset_names.rope });
++            const pr = try paged_rope_mod.PagedRope.init(gpa, &m.driver, m.ctx.device, rope_path, rope_want, try paged_rope_mod.poolMibEnv());
++            errdefer pr.deinit();
++            try m.runner.external("s.rope.main", pr.mainAddr());
++            try m.runner.external("s.rope.comp", pr.compAddr());
++            m.paged_rope = pr;
++            m.f.paged_rope = pr;
++        }
+         m.runner.carve = m.carve;
+         try m.runner.bind(&bp);
+         tr.step("buffer plan", cuda.usage(false));
+@@ -416,8 +428,9 @@ pub const Model = struct {
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+-        const want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
+-        try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, want, &m.runner, &m.f, &m.driver);
++        if (m.paged_rope == null) {
++            try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, rope_want, &m.runner, &m.f, &m.driver);
++        }
+         // release the 64 MiB pinned boot upload stage now that forms and RoPE are uploaded
+         try m.f.uploads.close();
+         tr.step("l2pf and rope", cuda.usage(false));
+@@ -555,6 +568,11 @@ pub const Model = struct {
+             gpa.destroy(p);
+         }
+         m.runner.deinit();
++        if (m.paged_rope) |pr| {
++            m.f.paged_rope = null;
++            pr.deinit();
++            m.paged_rope = null;
++        }
+         if (m.carve) |c| kvs.closeCarveout(gpa, c); // both pool and runner gave their spans back above
+         m.aot.deinit();
+         m.pl.deinit();
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+index 96fa64cf..c593b1b8 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -336,6 +336,7 @@ pub const GpuPass = struct {
+ 
+     /// An ingest of rows on the device without draining the stream: the position as a memset (setPos), then launches.
+     pub fn ingestAsync(x: *GpuPass, start: u64, row0: u32, n: u32) !void {
++        try x.f.ensureRope(start, start + n);
+         const r = x.f.runner;
+         const pos: i32 = @intCast(start);
+         try setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
+@@ -355,6 +356,7 @@ pub const GpuPass = struct {
+         }
+         const r = x.f.runner;
+         try r.stream.synchronize();
++        try x.f.ensureRope(start, start + n);
+         const pos: i32 = @intCast(start);
+         try setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
+         var la = std.heap.ArenaAllocator.init(x.gpa);
+@@ -475,6 +477,7 @@ pub const GpuPass = struct {
+ 
+     /// The pass's statics on the device, and its glue in place.
+     fn stagePass(x: *GpuPass, anchor: u32, start: u64) !void {
++        try x.f.ensureRope(start, start + @as(u64, @intCast(x.f.cfg.dspark_block)));
+         const r = x.f.runner;
+         try r.stream.synchronize();
+         x.fillStatics(anchor, start, x.h64, x.h32);
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu_device.zig b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+index 5b008734..3b0cf509 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+@@ -101,6 +101,7 @@ pub fn devOn(x: *const GpuPass) bool {
+ 
+ /// The device path: the statics from pinned staging (no sync), the pass (its graph once checks passed), the event.
+ pub fn devLaunch(x: *GpuPass, anchor: u32, start: u64) !void {
++    try x.f.ensureRope(start, start + @as(u64, @intCast(x.f.cfg.dspark_block)));
+     const d = x.dev.?;
+     const st = x.st;
+     const sv = try d.statics(0, @intCast(st.len64()), @intCast(st.len32()));
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 2f3a1bcb..9f1bf511 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -615,6 +615,11 @@ pub const SlotPass = struct {
+     fn runGroup(x: *SlotPass, ms: []const rows.Member) !void {
+         const f = x.f;
+         const n: u32 = f.cfg.dspark_block;
++        if (f.paged_rope != null) {
++            var rgs: [16]@import("paged_rope.zig").Range = undefined;
++            for (ms, rgs[0..ms.len]) |m, *rg| rg.* = .{ .lo = m.start, .hi = m.start + n };
++            try f.ensureRopeRanges(rgs[0..ms.len]);
++        }
+         const lay = emit.Layout.of(@intCast(ms.len), n, f.cfg.window);
+         const r = f.runner;
+         try r.stream.synchronize();
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index fdb76a67..309b755b 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -654,6 +654,11 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !v
+     const d = x.dev.?;
+     const f = x.f;
+     const n: u32 = width;
++    if (f.paged_rope != null) {
++        var rgs: [16]@import("paged_rope.zig").Range = undefined;
++        for (ms, rgs[0..ms.len]) |m, *rg| rg.* = .{ .lo = m.start, .hi = m.start + n };
++        try f.ensureRopeRanges(rgs[0..ms.len]);
++    }
+     const lay = emit.Layout.of(@intCast(ms.len), n, f.cfg.window);
+     const sv = try d.statics(at / @as(usize, n), @intCast(lay.len64), @intCast(lay.len32));
+     rows.stage(lay, n, f.cfg.window, @intCast(emit.ringRows(f.cfg)), x.one.shape.noise, ms, sv[0], sv[1]);
+@@ -682,6 +687,11 @@ pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @imp
+     const d = x.dev.?;
+     const f = x.f;
+     const n: u32 = width;
++    if (f.paged_rope != null) {
++        var rgs: [16]@import("paged_rope.zig").Range = undefined;
++        for (ms, rgs[0..ms.len]) |m, *rg| rg.* = .{ .lo = m.start, .hi = m.start + n };
++        try f.ensureRopeRanges(rgs[0..ms.len]);
++    }
+     const ej: u32 = if (emit_j > 0 and emit_j <= n) emit_j else n;
+     const compact = compact_req and d.fullCompactReady() and x.compact_w3j2 != null and n == 3 and ej == 2 and ms.len <= x.compact_w3j2.?.len;
+     if (compact_req and !compact) return error.Shape;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+index 5fc67339..d9e885db 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+@@ -19,6 +19,14 @@ const proj_check_rounds = core.proj_check_rounds;
+ pub fn ingestRound(x: *SlotPass, slots: []const u32, side: bool) !void {
+     const r = x.f.runner;
+     const b = x.bat.?;
++    if (x.f.paged_rope != null) {
++        var rgs: [16]@import("paged_rope.zig").Range = undefined;
++        for (slots, rgs[0..slots.len]) |sl, *rg| {
++            const pd = b.pend[sl].?;
++            rg.* = .{ .lo = pd.start, .hi = pd.start + pd.n };
++        }
++        try x.f.ensureRopeRanges(rgs[0..slots.len]);
++    }
+     const st = if (side) x.side.?.stream else r.stream;
+     if (side) try st.wait(x.side.?.mark);
+     const prefix: ?[]const u8 = if (side) "w.ovl." else null;
+@@ -108,6 +116,7 @@ pub fn projCheck(x: *SlotPass, a: std.mem.Allocator, slots: []const u32, st: cud
+ 
+ /// An ingest of a slot's rows on the device without draining the stream first (dspark_gpu.ingestAsync's form).
+ pub fn ingestAsync(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !void {
++    try x.f.ensureRope(start, start + n);
+     const r = x.f.runner;
+     const pos: i32 = @intCast(start);
+     try gpu.setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
+@@ -141,6 +150,7 @@ pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !v
+         x.valid[slot] = start + n; // the rows are not on the device: the context restarts after them
+         return;
+     }
++    try x.f.ensureRope(start, start + n);
+     const r = x.f.runner;
+     try r.stream.synchronize();
+     const pos: i32 = @intCast(start);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ed8a9682..9e2971e3 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -138,6 +138,15 @@ pub const Forward = struct {
+     progress: ?*@import("round_progress.zig").Progress = null,
+     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
+     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
++    paged_rope: ?*@import("paged_rope.zig").PagedRope = null,
++
++    pub fn ensureRope(f: *Forward, lo: u64, hi: u64) !void {
++        if (f.paged_rope) |pr| try pr.ensureRanges(&.{.{ .lo = lo, .hi = hi }});
++    }
++
++    pub fn ensureRopeRanges(f: *Forward, ranges: []const @import("paged_rope.zig").Range) !void {
++        if (f.paged_rope) |pr| try pr.ensureRanges(ranges);
++    }
+ 
+     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
+         var o = opts;
+@@ -281,6 +290,7 @@ pub const Forward = struct {
+     /// One decode window: `ids` at the slot's position. This rank's logits stay in the runner's "w.logits".
+     pub fn window(f: *Forward, ids_in: []const u32) !void {
+         if (f.stage_rank != null) return error.StageNeedsBoundary;
++        try f.ensureRope(f.slot.pos, f.slot.pos + ids_in.len);
+         return windowWithBoundary(f, ids_in, null, null);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 0a087a31..fde69616 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -355,6 +355,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+     const cs = try wsPair(a, plain, big);
+     try k4Acquire(f);
+     try reserve(f, start + na + nb);
++    try f.ensureRope(start, start + na + nb);
+     // the micro-batches' host sides: B's Engram tail is the slot's after A's ids (tailOf, as A's commit leaves it)
+     var pair: Pair = .{ .a = .{ .ids = ia, .pending = .{ .start = start, .n = na }, .tail = .{} }, .b = .{ .ids = ib, .pending = .{ .start = start + na, .n = nb }, .tail = .{} } };
+     pair.a.tail.len = f.slot.tail_len;
+@@ -429,6 +430,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+     const layers = if (replay) try encoderLayers(f, try f.backbone(a)) else try f.backbone(a);
+     const start = f.slot.pos;
+     try reserve(f, start + n);
++    try f.ensureRope(start, start + n);
+     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
+     const big = st.k4 and st.ws_ok and n > f.opts.prefill_rows;
+     const o = if (big) k4Options(image_opts.segmentOptions(f, ids)) else image_opts.segmentOptions(f, ids);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index fee6b3c5..bc5889a6 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -61,6 +61,11 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     f.multi = &m;
+     defer f.multi = null;
+     try enterRun(f, &m);
++    if (f.paged_rope != null) {
++        var rgs: [16]@import("paged_rope.zig").Range = undefined;
++        for (segs, rgs[0..segs.len]) |sg, *rg| rg.* = .{ .lo = sg.start, .hi = sg.start + sg.ids.len };
++        try f.ensureRopeRanges(rgs[0..segs.len]);
++    }
+     st.layers = layers;
+     st.moe = 0;
+     st.taps_rows = 0;
+@@ -161,6 +166,11 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+     f.multi = &m;
+     defer f.multi = null;
+     try enterRun(f, &m);
++    if (f.paged_rope != null) {
++        var rgs: [16]@import("paged_rope.zig").Range = undefined;
++        for (segs, rgs[0..segs.len]) |sg, *rg| rg.* = .{ .lo = sg.start, .hi = sg.start + sg.ids.len };
++        try f.ensureRopeRanges(rgs[0..segs.len]);
++    }
+     st.layers = layers;
+     st.moe = 0;
+     st.taps_rows = 0;
+@@ -212,6 +222,7 @@ pub fn finish(f: *Forward) !void {
+     st.layers = layers;
+     st.moe = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
++    try f.ensureRope(t.r0, t.r0 + t.m);
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, t.r0, cs);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(t.m), true);
+     f.last_rows = 0;
+diff --git a/zig/src/families/deepseek_v41/paged_rope.zig b/zig/src/families/deepseek_v41/paged_rope.zig
+new file mode 100644
+index 00000000..bfc34da5
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/paged_rope.zig
+@@ -0,0 +1,323 @@
++//! VMM-backed sparse FP32 RoPE tables (TF_DSV41_PAGED_ROPE=1): reserves full 513 MiB virtual ranges
++//! for `s.rope.main` and `s.rope.comp` (stable addresses for captured CUDA graphs & Triton kernels)
++//! while backing only active 2 MiB position windows (default 64 MiB = 32 chunks) paged on demand from rope.bin.
++const std = @import("std");
++const cuda = @import("cuda");
++const boot_mem = @import("boot_mem.zig");
++
++const log = std.log.scoped(.dsv41);
++
++pub fn enabled() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_PAGED_ROPE", false);
++}
++
++pub fn poolMibEnv() !u32 {
++    return @import("sys").environment.read(u32, "TF_DSV41_PAGED_ROPE_MIB", 64);
++}
++
++pub const Range = struct { lo: u64, hi: u64 };
++
++const Prop = extern struct {
++    type: c_int = 1, // CU_MEM_ALLOCATION_TYPE_PINNED
++    handle_types: c_int = 0,
++    loc_type: c_int = 1, // CU_MEM_LOCATION_TYPE_DEVICE
++    loc_id: c_int,
++    win32: ?*anyopaque = null,
++    compression: u8 = 0,
++    rdma: u8 = 0,
++    usage: u16 = 0,
++    reserved: [4]u8 = .{ 0, 0, 0, 0 },
++};
++
++const AccessDesc = extern struct {
++    loc_type: c_int = 1,
++    loc_id: c_int,
++    flags: c_int = 3, // CU_MEM_ACCESS_FLAGS_PROT_READWRITE
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Prop) == 32 and @offsetOf(Prop, "compression") == 24 and @sizeOf(AccessDesc) == 12);
++}
++
++const VmmApi = struct {
++    reserve: *const fn (*u64, usize, usize, u64, u64) callconv(.c) c_int,
++    addressFree: *const fn (u64, usize) callconv(.c) c_int,
++    create: *const fn (*u64, usize, *const Prop, u64) callconv(.c) c_int,
++    release: *const fn (u64) callconv(.c) c_int,
++    map: *const fn (u64, usize, usize, u64, u64) callconv(.c) c_int,
++    unmap: *const fn (u64, usize) callconv(.c) c_int,
++    setAccess: *const fn (u64, usize, *const AccessDesc, usize) callconv(.c) c_int,
++    granularity: *const fn (*usize, *const Prop, c_int) callconv(.c) c_int,
++};
++
++const posix_fadvise_fn = @extern(?*const fn (c_int, i64, i64, c_int) callconv(.c) c_int, .{ .name = "posix_fadvise", .linkage = .weak });
++const POSIX_FADV_DONTNEED: c_int = 4;
++
++const Slot = struct {
++    handle: u64 = 0,
++    mapped: bool = false,
++    table: u8 = 0,
++    chunk: u32 = 0,
++    last_tick: u64 = 0,
++};
++
++const empty_slot: u16 = std.math.maxInt(u16);
++
++pub const PagedRope = struct {
++    gpa: std.mem.Allocator,
++    driver: *const cuda.Driver,
++    device: cuda.abi.Device,
++    lib: std.DynLib,
++    api: VmmApi,
++    prop: Prop,
++    chunk_bytes: usize,
++    rows_per_chunk: u64,
++    want_bytes: usize,
++    half_bytes: usize,
++    va_len: usize,
++    n_chunks: u32,
++    va: [2]u64 = .{ 0, 0 },
++    fd: std.c.fd_t = -1,
++    slots: []Slot,
++    slot_of: [2][]u16,
++    staging: []u8,
++    tick: u64 = 1,
++    misses: u64 = 0,
++    evictions: u64 = 0,
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, device: cuda.abi.Device, path: []const u8, want_bytes: usize, pool_mib: u32) !*PagedRope {
++        var vmm_ok: c_int = 0;
++        if (d.api.cuDeviceGetAttribute(&vmm_ok, .virtual_memory_management_supported, device) != cuda.abi.success or vmm_ok == 0)
++            return error.VmmUnsupported;
++
++        var lib = std.DynLib.open("libcuda.so.1") catch return error.DriverUnavailable;
++        errdefer lib.close();
++        var api: VmmApi = undefined;
++        const names = .{
++            .{ "reserve", "cuMemAddressReserve" },
++            .{ "addressFree", "cuMemAddressFree" },
++            .{ "create", "cuMemCreate" },
++            .{ "release", "cuMemRelease" },
++            .{ "map", "cuMemMap" },
++            .{ "unmap", "cuMemUnmap" },
++            .{ "setAccess", "cuMemSetAccess" },
++            .{ "granularity", "cuMemGetAllocationGranularity" },
++        };
++        inline for (names) |n| @field(api, n[0]) = lib.lookup(@FieldType(VmmApi, n[0]), n[1]) orelse return error.MissingSymbol;
++
++        const prop: Prop = .{ .loc_id = device };
++        var gran: usize = 0;
++        if (api.granularity(&gran, &prop, 1) != cuda.abi.success or gran == 0) return error.VmmUnsupported;
++        const chunk_bytes = @max(gran, 2 << 20);
++        const rows_per_chunk: u64 = chunk_bytes / 256; // 64 f32 = 256 bytes/row
++        const va_len = std.mem.alignForward(usize, want_bytes, chunk_bytes);
++        const n_chunks: u32 = @intCast(va_len / chunk_bytes);
++
++        const path_z = try gpa.dupeSentinel(u8, path, 0);
++        defer gpa.free(path_z);
++        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY });
++        if (fd < 0) return error.RopeOpenFailed;
++        errdefer _ = std.c.close(fd);
++        const end_off = std.c.lseek(fd, 0, std.c.SEEK.END);
++        if (end_off < boot_mem.rope_header) return error.RopeTooShort;
++        const file_size: usize = @intCast(end_off);
++        const half_bytes = (file_size - boot_mem.rope_header) / 2;
++        if (half_bytes < want_bytes) return error.RopeTooShort;
++
++        const want_pool_bytes = @max(@as(usize, @max(pool_mib, 16)) << 20, 8 * chunk_bytes);
++        const pool_chunks = @min(2 * @as(usize, n_chunks), want_pool_bytes / chunk_bytes);
++
++        const pr = try gpa.create(PagedRope);
++        errdefer gpa.destroy(pr);
++
++        var va: [2]u64 = .{ 0, 0 };
++        for (0..2) |ti| {
++            if (api.reserve(&va[ti], va_len, chunk_bytes, 0, 0) != cuda.abi.success) {
++                if (ti == 1) _ = api.addressFree(va[0], va_len);
++                return error.VmmReserveFailed;
++            }
++        }
++        errdefer for (va) |v| { _ = api.addressFree(v, va_len); };
++
++        const slots = try gpa.alloc(Slot, pool_chunks);
++        errdefer gpa.free(slots);
++        @memset(slots, .{});
++        var created: usize = 0;
++        errdefer for (slots[0..created]) |s| { _ = api.release(s.handle); };
++        for (slots) |*s| {
++            if (api.create(&s.handle, chunk_bytes, &prop, 0) != cuda.abi.success) return error.VmmCreateFailed;
++            created += 1;
++        }
++
++        const m0 = try gpa.alloc(u16, n_chunks);
++        errdefer gpa.free(m0);
++        const m1 = try gpa.alloc(u16, n_chunks);
++        errdefer gpa.free(m1);
++        @memset(m0, empty_slot);
++        @memset(m1, empty_slot);
++
++        const staging = try gpa.alloc(u8, chunk_bytes);
++        errdefer gpa.free(staging);
++
++        pr.* = .{
++            .gpa = gpa,
++            .driver = d,
++            .device = device,
++            .lib = lib,
++            .api = api,
++            .prop = prop,
++            .chunk_bytes = chunk_bytes,
++            .rows_per_chunk = rows_per_chunk,
++            .want_bytes = want_bytes,
++            .half_bytes = half_bytes,
++            .va_len = va_len,
++            .n_chunks = n_chunks,
++            .va = va,
++            .fd = fd,
++            .slots = slots,
++            .slot_of = .{ m0, m1 },
++            .staging = staging,
++        };
++        // Pre-map chunk 0 of both tables (covers positions 0..8191 / 0..16383)
++        try pr.ensureRanges(&.{.{ .lo = 0, .hi = 1 }});
++        const full_mib = (2 * want_bytes) >> 20;
++        const phys_mib = (pool_chunks * chunk_bytes) >> 20;
++        log.info("paged rope: VMM {d} MiB virtual backed by {d} MiB physical ({d} x {d} MiB chunks, {d} MiB saved)", .{
++            full_mib, phys_mib, pool_chunks, chunk_bytes >> 20, full_mib -| phys_mib,
++        });
++        return pr;
++    }
++
++    pub fn deinit(pr: *PagedRope) void {
++        for (pr.slots) |s| {
++            if (s.mapped) {
++                const addr = pr.va[s.table] + @as(u64, s.chunk) * pr.chunk_bytes;
++                _ = pr.api.unmap(addr, pr.chunk_bytes);
++            }
++            if (s.handle != 0) { _ = pr.api.release(s.handle); }
++        }
++        for (pr.va) |v| { if (v != 0) { _ = pr.api.addressFree(v, pr.va_len); } }
++        if (pr.fd >= 0) { _ = std.c.close(pr.fd); }
++        pr.lib.close();
++        pr.gpa.free(pr.staging);
++        pr.gpa.free(pr.slot_of[0]);
++        pr.gpa.free(pr.slot_of[1]);
++        pr.gpa.free(pr.slots);
++        pr.gpa.destroy(pr);
++    }
++
++    pub fn mainAddr(pr: *const PagedRope) u64 {
++        return pr.va[0];
++    }
++
++    pub fn compAddr(pr: *const PagedRope) u64 {
++        return pr.va[1];
++    }
++
++    /// Ensure every RoPE chunk needed for `[r.lo, r.hi + 64]` (both `s.rope.main` and `s.rope.comp` indexed by `pos`) is mapped.
++    pub fn ensureRanges(pr: *PagedRope, ranges: []const Range) !void {
++        if (ranges.len == 0) return;
++        pr.tick += 1;
++        const now = pr.tick;
++
++        const Need = struct { table: u8, chunk: u32 };
++        var needed: [64]Need = undefined;
++        var n_needed: usize = 0;
++        var any_miss = false;
++
++        for (ranges) |r| {
++            const hi_pad = r.hi + 64;
++            const c_lo: u32 = @intCast(@min(r.lo / pr.rows_per_chunk, pr.n_chunks - 1));
++            const c_hi: u32 = @intCast(@min(hi_pad / pr.rows_per_chunk, pr.n_chunks - 1));
++
++            const pairs = [_]struct { u8, u32, u32 }{ .{ 0, c_lo, c_hi }, .{ 1, c_lo, c_hi } };
++            for (pairs) |pair| {
++                const t = pair[0];
++                var c = pair[1];
++                while (c <= pair[2]) : (c += 1) {
++                    const si = pr.slot_of[t][c];
++                    if (si != empty_slot) {
++                        pr.slots[si].last_tick = now;
++                    } else {
++                        any_miss = true;
++                        var dup = false;
++                        for (needed[0..n_needed]) |x| {
++                            if (x.table == t and x.chunk == c) {
++                                dup = true;
++                                break;
++                            }
++                        }
++                        if (!dup and n_needed < needed.len) {
++                            needed[n_needed] = .{ .table = t, .chunk = c };
++                            n_needed += 1;
++                        }
++                    }
++                }
++            }
++        }
++        if (!any_miss) return;
++
++        var synced = false;
++        const acc: AccessDesc = .{ .loc_id = pr.device };
++        for (needed[0..n_needed]) |nd| {
++            if (pr.slot_of[nd.table][nd.chunk] != empty_slot) {
++                pr.slots[pr.slot_of[nd.table][nd.chunk]].last_tick = now;
++                continue;
++            }
++            // Pick a free physical slot, or LRU slot not touched at `now`.
++            var pick: ?usize = null;
++            var best_tick: u64 = std.math.maxInt(u64);
++            for (pr.slots, 0..) |s, idx| {
++                if (!s.mapped) {
++                    pick = idx;
++                    break;
++                }
++                if (s.last_tick < now and s.last_tick < best_tick) {
++                    best_tick = s.last_tick;
++                    pick = idx;
++                }
++            }
++            const si = pick orelse return error.RopePoolExhausted;
++            var sl = &pr.slots[si];
++            if (sl.mapped) {
++                if (!synced) {
++                    try pr.driver.synchronize();
++                    synced = true;
++                }
++                const old_va = pr.va[sl.table] + @as(u64, sl.chunk) * pr.chunk_bytes;
++                if (pr.api.unmap(old_va, pr.chunk_bytes) != cuda.abi.success) return error.VmmUnmapFailed;
++                pr.slot_of[sl.table][sl.chunk] = empty_slot;
++                sl.mapped = false;
++                pr.evictions += 1;
++            }
++            const new_va = pr.va[nd.table] + @as(u64, nd.chunk) * pr.chunk_bytes;
++            if (pr.api.map(new_va, pr.chunk_bytes, 0, sl.handle, 0) != cuda.abi.success) return error.VmmMapFailed;
++            if (pr.api.setAccess(new_va, pr.chunk_bytes, &acc, 1) != cuda.abi.success) {
++                _ = pr.api.unmap(new_va, pr.chunk_bytes);
++                return error.VmmAccessFailed;
++            }
++            const byte_off: usize = @as(usize, nd.chunk) * pr.chunk_bytes;
++            const to_read: usize = @min(pr.chunk_bytes, pr.want_bytes -| byte_off);
++            if (to_read > 0) {
++                const file_off: i64 = @intCast(boot_mem.rope_header + @as(usize, nd.table) * pr.half_bytes + byte_off);
++                var got: usize = 0;
++                while (got < to_read) {
++                    const n = std.c.pread(pr.fd, pr.staging.ptr + got, to_read - got, file_off + @as(i64, @intCast(got)));
++                    if (n <= 0) return error.RopeReadFailed;
++                    got += @intCast(n);
++                }
++                if (to_read < pr.chunk_bytes) @memset(pr.staging[to_read..], 0);
++                try (cuda.DeviceBuffer{ .d = pr.driver, .ptr = new_va, .len = pr.chunk_bytes }).upload(0, pr.staging[0..to_read]);
++                if (@import("builtin").os.tag == .linux) {
++                    if (posix_fadvise_fn) |fa| _ = fa(pr.fd, file_off, @intCast(to_read), POSIX_FADV_DONTNEED);
++                }
++            }
++            sl.mapped = true;
++            sl.table = nd.table;
++            sl.chunk = nd.chunk;
++            sl.last_tick = now;
++            pr.slot_of[nd.table][nd.chunk] = @intCast(si);
++            pr.misses += 1;
++        }
++    }
++};
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index e39f9040..db0abd39 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -45,6 +45,8 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .max = 2147483647, .blank_default = false, .forms = "a whole graph-cache maximum from 0 to 2147483647 (unset: 48)" },
+             .{ .name = "TF_DSV41_PROGRAMS_MAX", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole program-cache maximum from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited)" },
+             .{ .name = "TF_DSV41_STREAM_BUDGET_MIB", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2048, .blank_default = false, .forms = "a whole stream top-k scratch budget in MiB from 1 to 2048 (unset: 256)" },
++            .{ .name = "TF_DSV41_PAGED_ROPE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 backs RoPE tables with sparse VMM chunks paged from rope.bin)" },
++            .{ .name = "TF_DSV41_PAGED_ROPE_MIB", .scope = .dsv41, .kind = .u32, .min = 16, .max = 512, .blank_default = false, .forms = "a whole paged RoPE physical pool size in MiB from 16 to 512 (unset: 64)" },
+             .{ .name = "TF_DSV41_GRAPH_BUCKET", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t\r\n", .forms = "a whole count 1..4294967295 (default 2048)" },
+             .{ .name = "TF_DSV41_GRAPH_BUCKET_GROW", .scope = .dsv41, .kind = .positive_real, .min = 1, .max = 16, .blank_default = false, .forms = "a finite graph bucket growth factor from 1 to 16 (unset: 1.25)" },
+             .{ .name = "TF_DSV41_GRAPH_ROWS_MAX", .scope = .dsv41, .kind = .u64, .trim = " \t\r\n", .forms = "a whole count 0..18446744073709551615 (default 64)" },

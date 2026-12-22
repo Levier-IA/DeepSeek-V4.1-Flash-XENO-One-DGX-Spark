@@ -1,0 +1,25 @@
+From c63fa96e786cd028131ac478f3c18dfe5eb76401 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:00:06 +0200
+Subject: [PATCH 087/102] dsv41: expose HTTP and SSE logprobs capability in
+ serve_engine
+
+---
+ zig/src/families/deepseek_v41/serve_engine.zig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 277cf756..e3ae40ef 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -165,6 +165,7 @@ pub const Served = struct {
+         s.x.attach(&s.core);
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
++        s.host.info_.logprobs = tgt.vtable.scored_prompt != null;
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+         s.vision_sc = null;
+         s.vision_native = null;
+-- 
+2.43.0
+

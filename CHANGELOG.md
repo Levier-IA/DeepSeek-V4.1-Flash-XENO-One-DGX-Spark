@@ -1,0 +1,590 @@
+# Changelog
+
+## 2026-12-17 (One DGX Spark · TP=1)
+
+- **Single DGX Spark (`TP=1`) full 1M KV + DSpark + Native CUDA Vision recipe (`./start.sh`, `./scripts/prepare-tp1.sh`):**
+  - Default TP=1 configuration (`DERISKED=0`) serves `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` (and `DERISKED=1` serves `Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark` with isolated caches and `SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED`; `scripts/prepare-tp1.sh` auto-downloads the matching checkpoint via `hf download` when missing/incomplete unless `AUTO_DOWNLOAD=0`) — `1.55 bpw + DSpark + Vision`, `98.8%` of 2× Spark 2.9 bpw benchmark accuracy across 619 problems + 53/53 hard suite, with **1,048,576 context / 1,048,576 5-bit KV pool**, **4 concurrent slots**, `MAX_TOKENS=131072`, DSpark speculative decoding, and [`spark-attic`](https://github.com/bertholomus/spark-attic) display carveout (`2,043 / 2,044 MiB` utilized).
+  - **Single-Spark memory & engine patches (`0077`–`0086`):**
+    - `0077`: TP=1 `wo_a` AOT width groups (`4..7`).
+    - `0078`: 1-bit (`K2=2`) routed expert prefill support for mixed-width 1.55 bpw checkpoints.
+    - `0079`: bound host program caches (`TF_DSV41_PROGRAMS_MAX=24`).
+    - `0080`: right-size decode `expert_rows` (`1024 → 64`) when `OWN_PREFILL=1` and greedily pack extra persistent/workspace buffers into spare `spark-attic` display carveout.
+    - `0081`: temporary planning arenas + release 64 MiB boot upload stage + Linux `malloc_trim(0)`.
+    - `0082`: configurable `longpf` stream top-k scratch (`TF_DSV41_STREAM_BUDGET_MIB=64`, `+192 MiB` GPU RAM).
+    - `0083`: lazy DSpark host Markov mirror (`+126 MiB` anonymous host RAM).
+    - `0084`: alias mutually exclusive `L.ix.stream` / `L.ix.scores` (`+64 MiB` GPU RAM).
+    - `0085`: CUDA VMM-backed sparse FP32 RoPE tables (`513 → 64 MiB`, `+449 MiB` GPU RAM, CUDA-graph-safe).
+    - `0086`: native embedded streaming BF16 CUDA Vision encoder (`TF_DSV41_VISION_NATIVE=1`, 7 CUDA kernels incl. 8-warp `uint4`-coalesced shared-memory FlashAttention, `0 MiB` idle, `175 MiB` transient freed, `cos = 0.99998` vs PyTorch, up to 50 images / 40,000 visual tokens per request, eliminates `dsv41-vision` sidecar container on TP=1).
+  - **Additional engine, kernel, and tooling patches (`0087`–`0102`):** HTTP/SSE logprobs (`0087`), 5-state hysteresis unified memory guard (`0088`, `0102`), kernel speedups including FP8 E4M3 routed experts (`0089`–`0095`, `0098`–`0101`), adaptive prefill chunking (`0096`), `TCP_NODELAY` + bounded SSE pacer (`0097`), plus `scripts/fleet-doctor.py`, `scripts/qualify.sh`, `tools/logprobs.py`, `tools/smoothness.py`, and `tools/vision/jpeg_recovery.py`.
+  - **Verified on live headless GB10 hardware:** `4.80 GiB` post-boot / `4.40 GiB` settled / `3.817 GiB` global lowest `MemAvailable` across all 5 stress phases (7× Native Vision OCR, 4× thinking at `80.8 agg tok/s`, cold `852,986`-token needle at `1,178 tok/s` across `>200` VMM Paged RoPE chunks, 4× ~256K = `1,023,935` live KV = 97.7% of 1M pool at `1,657 agg tok/s` with 4/4 exact hits, and 12× alternating buckets).
+
+## 2026-12-15 (v1214)
+
+- Add `DERISKED=0|1` flag (default `0`) in `scripts/config.sh`, `scripts/prepare.sh`, `scripts/local.sh.example`, and `README.md`: setting `DERISKED=1` selects [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) (`MODEL_DIR=~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`, `SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED`), isolates per-model caches (`prepared`, `assets`, `sessions`, `cache`), guards against accidentally reusing the stock `MODEL_DIR`, and reuses the packed 1214 Engram shards.
+- Lower default shared FP8 MLA KV pool (`POOL_TOKENS`) from `2,097,152` (2.0M, `3.50 GiB/rank`) to `1,572,864` (1.5M, `2.62 GiB/rank`) in `scripts/config.sh`, `scripts/local.sh.example`, and `README.md`, freeing `~0.88 GiB/rank` of head/worker RAM headroom under multi-stream + vision workloads while retaining native 1M per-stream context (`CONTEXT=1048576`).
+- `zig/patches-upstream/0075` (fixes #163 — `Error: SharedFeedbackLost` under concurrent decoding):
+  - `dsv41` attaches its own DSpark row policy (`e.trim = x.policy.rows()`), which causes `windows.allocate()` to return early via `trimmed()` and skip `shared_reprobe.keep()`. Previously, `shared_reprobe.apply()` still ran on concurrent rounds, stranding `t.rows != null` (`inflight = true`) forever until `t.idle > cap + cap * peers` (385 rounds at `C=2`) aborted all streams in the round with `SharedFeedbackLost`.
+  - Adding `if (e.trim != null) return;` in `shared_reprobe.apply()` (matching `shared_price.zig` and `lone_copy.zig`) eliminates the bug cleanly.
+- `zig/patches-upstream/0076` (fixes #169 — prompt cache skipped for requests with images):
+  - Patch `0074` disabled session lookup and snapshot whenever `imgs.len > 0`, forcing full re-prefill from token 0 on every turn after an image entered a conversation.
+  - Now resumes and saves the pure-text prefix strictly before the first image (`text_end`), preserving exact prefix reuse without ever caching image pseudo-IDs.
+- Script, config, and tooling fixes (#160, #161, #162, #164, #166, #167, #172):
+  - Auto-disable `DRAFT_CHAIN` / `DRAFT_CHAIN_CUDA` when `PARALLEL=1` so single-slot launches don't fail AOT with `ChainWithoutSlotDrafts` (#162); forward optional `GRAPH_FLOOR_GIB` / `GRAPHS_MAX` in `scripts/config.sh` (#158).
+  - Add configurable `VISION_WAIT` (default `300s`), allow `max` in `REASONING_EFFORT`, and replace remaining hardcoded `DeepSeek-V4.1-Flash-1017` strings with `SERVED_NAME` / `DeepSeek-V4.1-Flash-1214` (#166).
+  - Support `API_KEY` / `API_KEY_FILE` in `tools/validate.py` via `client.open_url` (#160).
+  - Print exact `hf download` instructions when `MODEL_DIR` is missing in `scripts/prepare.sh` and add EXL3 download + troubleshooting docs to `README.md` (#161, #167).
+  - Add boot-safe `systemd/supervise.sh` wrapper for `systemd/dsv41-tensorfold.service` (#172).
+- Enable multi-slot prefix KV caching (`SESSION_SLOTS=1` → `TF_DSV41_SESSION_SLOTS=1` in `scripts/config.sh`, #162, #164):
+  - Previously, `scripts/config.sh` set `TF_DSV41_SESSIONS=1` and mounted `/sessions`, but with the default `PARALLEL=4`,
+    TensorFold automatically disabled sessions (`sessions: off with 4 live slots`) unless `TF_DSV41_SESSION_SLOTS=1` was also
+    passed — causing every multi-turn request to re-prefill from scratch (`cached=0`).
+  - Forwarding `SESSION_SLOTS` (default `1`) activates prefix caching across all live slots (~0.1 GiB boot delta).
+    Verified on 2× DGX Spark (`PARALLEL=4`, `DRAFTS=1`, `VISION=1`): `tools/prompt_reuse.py 40000 --require-counter` PASS
+    (`0%` → `99%` cached, `11.6 s` → `0.6–0.7 s`), ~94K-token multi-turn `33.54 s` → `0.48 s` (`100%` cached), interleaved
+    7-image vision + 4-slot concurrent text/vision clean, `toolcheck.py` PASS, `needle.py` (194,871 tok) PASS.
+- Vision sidecar memory & cluster balance (`tools/vision/vision_encoder.py`, `scripts/config.sh`, `start.sh`, `stop.sh`):
+  - Release PyTorch CUDA activation cache in `vision_encoder.py`: `handle()` now deletes per-image intermediate tensors (`patches`, `types`, `span`) and runs `gc.collect()` + `torch.cuda.empty_cache()` in a `finally:` block after every request while keeping ViT/aligner weights preloaded and warm, preventing permanent ~1.4 GiB unified-memory growth after multi-image batches.
+  - Added optional `VISION_ON_WORKER=1` (default `0`): runs `dsv41-vision` on the worker Spark over CX7 (auto-binding to `LINK_WORKER_ADDR[1]` / `FABRIC_PEER`, or explicit `VISION_ADDR`) to balance head vs worker memory when the head carries extra host services. `stop.sh` now stops and removes `dsv41-vision` on both head and workers so no orphan container is left behind.
+  - Lowered default `MEMGUARD_GIB` from `2.5` to `2.0` (aligned with `FLOOR_HARD_GIB=2.0`, `FLOOR_GIB=3.5`, `SERVE_DIP_GIB=2.0`) to prevent false `memguard` kills during normal serving dips on 121 GiB Sparks.
+- `zig/patches-upstream/0074` + `tools/vision/` (`VISION=1`, `VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=40000`, `POOL_TOKENS=2097152`):
+  adds full vision (up to **50 images/request**) and **video (`video_url`)** support to CUDA `dsv41-serve`. Four zero-spill CUDA
+  kernels (`dsv41_vision_fill`, `dsv41_image_keep`, `dsv41_image_split`, `dsv41_image_merge`) wire TensorFold's `forward_hooks.Vision`
+  (Engram keep + `bias_vl` MoE routing + rank-0 embedding injection), bridged to a rank-0 GPU sidecar (`dsv41-vision`, DeepSeek's
+  reference `vision.py` + `image_processor.py` + PyAV `video_frames.py`). Verified single-image OCR (`0.45s`), 50-image batch
+  (`7.62s`, 9,778 tok), 51-image HTTP 400 refusal, MP4 `video_url` (`1.98s`), and post-vision text with `5.4 GiB` free on both Sparks.
+  Default `SERVED_NAME` updated to `DeepSeek-V4.1-Flash-1214`.
+- `zig/patches-upstream/0070` (`MARKOV_FP8=1`, default on): rank-local FP8 E4M3+UE8M0 `dspark.markov.w2` packing and scoring
+  (`dsv41_ds_markov_pack_fp8`, `dsv41_ds_markov_scores_full_fp8`, 0 register spills on `sm_121a`, `+15.8 MiB/rank`). Halves `W2`
+  read traffic (`33.1 → 16.56 MB/rank`), cutting calibrated draft latency (`W3 S=1: 4.08 → 3.55 ms`, `W5 S=1: 4.29 → 3.95 ms`).
+- `zig/patches-upstream/0071` & `0072` (`COPY_DRAFTER=1`, `COPY_FIRST=1`, `PREDICTION=1`, `PREDICTION_MAX=65536`, default on):
+  wires `copy_first` to skip the DSpark pass on priced copy hits and adds OpenAI `"prediction"` field support (string or text-part
+  array, 4 MiB / 65,536-token cap, sentinel-separated before prompt). Verified `95.0 → 196.4 tok/s` (`2.07×`, 0 diffs) on exact
+  external predictions and 0 diffs across multi-part, partial, wrong, and malformed predictions.
+- `zig/patches-upstream/0073` (always on): DeepSeek-V4.1-Flash-1214 `tokenize_prompt` control-token boundaries — keeps the 8
+  grounding markers (`<｜ref｜>`, `<｜box｜>`, `<｜point｜>`, `<｜polygon｜>` and closing tags) unmasked in assistant content,
+  reasoning, and tool parameter keys/values while keeping all user/system/tool control-token spellings masked as ordinary BPE text.
+  Verified exact token-count parity (`85 / 85 / 30 / 29`) against `DeepSeek-V4.1-Flash-1214/encoding/encoding.py` on both
+  `/v1/chat/completions` and `/v1/messages/count_tokens`, plus `anthropiccheck.py` passing.
+
+## v1017 (Archive)
+
+- `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
+  bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
+  count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
+  `MissingTritonVariant` and later requests with `CudaFailed (901)` (issues #65, #63; 524,288 and 1,048,576 did not).
+  The engine side (ending a failed capture on the side stream too) is still open in #65. Test in
+  `scripts/test_scripts.py`. Reported by **Cristiano Revil ([cristianorevil](https://github.com/cristianorevil))** and
+  **XueYun ([xueyuenet](https://github.com/xueyuenet))**, with the window data from **ldenaeyer**.
+- `zig/patches/0059-lane-thread-binds-context.patch` (always on): the lane host's thread makes its CUDA context
+  current as it starts. With the spill tier on, the first request after a start that resumed a state from disk
+  reached the tier's restore (through the prompt cache, whose calls are not wrapped) before any backend call had bound
+  the context on that thread: the restore failed with `CUDA_ERROR_INVALID_CONTEXT` and the request prefilled from 0.
+  Host test: `lane_host_tier_test.zig` (fails without the change). Not yet run on a pair. Reported with the
+  diagnosis by **Phan Quý Nguyên ([NguyenPhan2810](https://github.com/NguyenPhan2810))**, issue #102.
+- `zig/patches/0058-responses-include-encrypted.patch` (always on): `/v1/responses` accepts and ignores
+  `include: ["reasoning.encrypted_content"]`, which Pi and other Responses-API clients send with every reasoning
+  request; before, each such request was refused with a 400. Other `include` values are still refused. Test:
+  `zig/src/server/responses_include_test.zig` (fails without the change). Reported by **Unitea
+  ([unitea1992](https://github.com/unitea1992))**, issue #99.
+- `zig/patches/0057-drop-reasoning-history.patch` (`DROP_REASONING_HISTORY=1`, off by default): rank 0's
+  `--drop-reasoning-history` removes `reasoning_content` from every assistant turn before the chat template renders, for
+  clients that replay each turn's reasoning in a tool loop (long agent runs drifted into flat, then repeating reasoning:
+  3 of 6 replayed replies looped without it, 0 of 6 with it). With it on, each turn re-prefills the previous reply.
+  `start.sh` accepts only `0`/`1`. Sent as `0049`; renumbered (0049-0051 are Lukasz Raczylo's). By **marknx
+  ([marknx](https://github.com/marknx))**, [pull request #116](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/116).
+- `start.sh`'s Engram pre-flight (`port_engram_check`, issue #61) lists a folder the way the engine's rank fingerprint
+  now does: every entry but a directory, dotfiles included, its size read through symlinks (rebased `0016`,
+  `rank_identity.zig`'s `listing()` stats through links since the move to `fbbc971`). It still skipped symlinks, so with
+  `SPILL_GIB` on and `HEAD_ENGRAM_DIR` empty it refused a start the engine accepts: rank 0's HF snapshot listed nothing
+  against the worker's copied files. `HEAD_ENGRAM_DIR` is now optional (local Engram reads); folders that really differ
+  are still refused before anything is stopped. `scripts/port_test.sh` covers a symlinked snapshot, a directory in it and
+  a dotfile. Reported by **Kyungtaek Lee ([lastingchild](https://github.com/lastingchild))**.
+- `zig/patches/0040-restore-room.patch` (on with `SPILL_GIB` or `KV_SHARD=1`, no switch): a disk restore or a memory
+  resume that the KV pool has no room for while other streams run now gets its room the way a prompt pass does, instead
+  of the prompt running from 0. A restore refused with `ContextFull` goes back to the queue's front and asks again, for
+  `TF_SPILL_LOAD_WAIT_MS` (30 s) at most, then takes what memory holds as before; `/metrics` counts
+  `prompt_cache_restores_room_waits` and `prompt_cache_restores_room_wait_expired`. With `KV_SHARD=1` a restore whose
+  part no eviction frees moves one live stream to the other part first, and, with carries on (the default), a hit its
+  part cannot keep resumes in place (the kept states over its tail give their room, one live stream moves, or it waits
+  up to 10 s) instead of being dropped. While it waits, the request holds the queue as a waiting prompt pass does.
+  Before it, one conversation of about 600K tokens ran from 0 fourteen times in 36 hours on a pair (4 restores, 10
+  hits). Host tests in `lane_host_robust_test.zig` (each also with the prompt pass in pieces and cut-ins),
+  `kv_lanes.zig` and `parts.zig` ("11 room", three mutants). By **[nuk3s](https://github.com/nuk3s)**.
+- `zig/patches/0041-service-between-pieces.patch` (always on): with the spill tier on (`SPILL_GIB`) and `TF_FILL_CHUNKS`
+  set, the run loop asked for the service of parked work (restores, staged writes, deferred retries) on every loop while
+  a prompt pass waited for its next piece, and the service fence (`0020`) refused it each time: `tensorfold:service_refused`
+  went up, the log called it "an engine bug" once, a debug build panicked, and parked work moved only inside a piece. The
+  run loop now services it between two pieces, as `Stream.between` does inside one. Nothing changes without
+  `TF_FILL_CHUNKS`, with `SPILL_GIB=0` or with `KV_SHARD=1`. A host test that panics without the fix.
+  By **[nuk3s](https://github.com/nuk3s)**.
+- `zig/patches/0047-replayed-reasoning.patch` (always on): an assistant message's `reasoning` field reaches the chat
+  template as its `reasoning_content`, as vLLM's `chat_utils` reads it. The engine read only `reasoning_content`, and
+  LiteLLM's `hosted_vllm` provider (1.103.4) removes that field from assistant messages and keeps `reasoning`, so a
+  client behind it lost all of its replayed thinking and every history turn rendered as `<think></think>` and the
+  answer. In one 22-turn tool session that grows from 0.6K to 171K tokens (temperature 0, on a pair), the next reply
+  thought at 22 of 22 points with the reasoning in history and at 6 of 22 without it (0 of 9 above 100K). A client's own
+  `reasoning_content` wins; a request without an assistant `reasoning` field renders byte for byte as before. Two host
+  tests in `messages.zig` fail without the change. By **[nuk3s](https://github.com/nuk3s)**.
+- `zig/patches/0048-stream-tool-calls.patch` (always on): DeepSeek-V4.1's DSML tool calls stream as they decode. The
+  engine sent each call whole when the reply ended, so a client saw nothing while the model wrote it: on a pair, a Write
+  call's 869 characters of arguments came through LiteLLM's `/v1/messages` as one `input_json_delta` after 4.1 s without
+  an event. Now a call's header goes out when its invoke name is whole, string values go out as JSON-escaped pieces while
+  they decode, and other values when their parameter closes. The pieces join to the parsed arguments byte for byte, and
+  the finish checks what went out against the parse and sends nothing twice. On a pair with the patch, a Write call with
+  1,014 characters of arguments streamed as 47 argument deltas on the chat route and 48 `input_json_delta` on
+  `/v1/messages` (1 and 1 on the image before it), and as 46 through LiteLLM's `/v1/messages`. Requests without tools,
+  whole replies and `parallel_tool_calls: false` are unchanged. Route tests with real DeepSeek-V4.1 token sequences (10 of
+  14 fail without the patch), a golden stream and a fuzz test of 14,000 replies. By **[nuk3s](https://github.com/nuk3s)**.
+- `zig/patches/0051-prompt-rows.patch` (`TF_DS_PROMPT_WINDOW_ROWS`, `TF_DS_PROMPT_GEMM_ROWS`; unset: the engine unchanged): two switches choose the kernels a short prompt chunk takes. On a GB10 pair `TF_DS_PROMPT_WINDOW_ROWS=128` took about 40 ms off the first token of prompts of 64 to 127 tokens (greedy replies unchanged, the author's engine line). By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #106](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/106).
+- `zig/patches/0050-draft-calibration.patch` (`TF_DS_T25_DRAFT_CAL=w`, off unless set): each stream calibrates its draft survival by the acceptance its verifies realise, so a stream whose text accepts fewer drafts than the prior expects is granted fewer, and one that accepts more is granted more. On a GB10 pair with `w=0.05`, greedy prose went from 79.7 to 85.4 tok/s and code stayed at 115.9 (the author's engine line, same hardware and model), and replies were unchanged. `TF_DS_T25_CAL_LOG=n` prints every n-th calibrated verify. By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #105](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/105).
+- `zig/patches/0049-first-draft-depth.patch` (always on): a stream's first drafts after its prompt take the head's depth, as every later round does. The learned-cost rule priced them from the load-time table before any round was measured, so the first request after boot drafted 3 where the same request warm drafted 5, and its greedy reply could differ from the warm reply. On a GB10 pair the first greedy reply after boot matched the warm one for all 8 prompts of a fixed set at six consecutive builds after the fix, and for 7 of 8 before it. By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #104](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/104).
+- `zig/patches/0056-server-picture-prepare-scratch.patch` (always on): `spans()` (`zig/src/server/prompt.zig`) prepared every picture
+  of a request in the request's arena, whose frees reclaim almost nothing, so a 1024x650 screenshot kept ~16 MiB until the request ended,
+  for every picture on every turn (the cached prefix's pictures are prepared again for their digests). A scratch arena on the
+  server's allocator now holds one picture's preparation at a time and only the payload is copied out; a refusal's message is
+  copied out first. On a pair, a cold request with 30 screenshots took the head's `MemAvailable` 0.23 GiB under its level
+  just before, against 0.71 GiB without the patch (~16 MiB a picture).
+  By **marknx ([marknx](https://github.com/marknx))**, [pull request #112](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/112).
+- `zig/patches/0046-server-get-delete-body-discard.patch` (always on): a `GET` or `DELETE` that carries a request body has
+  it read and dropped before its route. The dispatch read no body on either method, so the bytes stayed in the socket and
+  the next request on that connection was parsed from them: on the image before this patch, a `GET /models` after a
+  body-carrying one answered `501 Unsupported method ('probe=0044&scanner=1GET')`. By **Christopher A. Williamson
+  ([cawilliamson](https://github.com/cawilliamson))**, [pull request #37](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/37)
+  of the 4-Spark recipe, where it is `0044`; carried as sent. `tools/claims/0046-server-get-delete-body-discard.sh`, written
+  by **Hector Isaza ([hecisaza](https://github.com/hecisaza))** with the verify step of
+  [inference-agent-kit](https://github.com/hecisaza/inference-agent-kit), checks it on a running server: on a pair it exits 1 on
+  the image before the patch and 0 on `exl3-tp2-9d0f4a04af7f`, whose replies to `tools/exact.py`'s 39 prompts are identical
+  ([measurements](docs/measurements.md)).
+- `zig/patches/0042-kv-shard-pieces.patch` (no switch of its own): with `KV_SHARD=1` a prompt pass runs in pieces, so
+  `TF_FILL_CHUNKS`, `TF_FILL_CUT_IN` and the rest work with KV sharding. Before, `Lanes.prefillPart` ran every sharded
+  pass whole: a short request waited for a cold long prompt (25.7 s for one sent 8 s into a 70K-token prompt; 0.37-0.5 s
+  with `0042` and `TF_FILL_CHUNKS=1 TF_FILL_CUT_IN=8192`, the long reply's tokens unchanged), and
+  `TF_FILL_CHUNKS` still turned `0005`'s interleave off. A pass keeps its extent and part between its pieces; its
+  borrowed twins are pinned only while a chunk runs, so a placement between two pieces may give them back (the pass
+  then fetches). A pass a short prompt cut into binds its twins again as it resumes, on rank 0 and on the follower at
+  the `fill_resume` frame: before, the planner's fill stayed the cut-in's, and the cut-in's first decode round would
+  have re-made the view at the cut-in's extent on the paused pass's slot. Without `TF_FILL_*` nothing changes. By
+  **Robert Wojciechowski ([wojo](https://github.com/wojo) on GitHub, [@rwojo](https://x.com/rwojo) on X)**.
+- `zig/patches/0043-picture-resume-skip.patch` (always on, issue #90): a prompt pass that resumes a kept state no longer runs
+  the vision tower for, or sends rank 1 the rows of, the pictures wholly before the kept state's end. Since the pin
+  moved to `fbbc971`, every turn of a conversation that carries pictures re-ran the tower on all of them and sent all
+  their rows across, ~5.5 s per request on a pair regardless of the prompt's length, although those rows are never read
+  (embedding, image routing and the Engram mask only touch the spans that overlap the chunk being computed). `0021`
+  skipped them on the `629c524` pin (`pictureNeedsRows`); the rebase onto `fbbc971` kept the helper and its test but
+  lost the call in `fillOpen`, which this restores. Pictures that straddle the resume point, and passes that do not
+  resume, are handled as before.
+  By **Dick Lai ([laidick](https://github.com/laidick))**, [pull request #93](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/93).
+- `zig/patches/0045-cut-in-tail.patch` (with `TF_FILL_CUT_IN`): a queued prompt cuts in between another pass's pieces when the tokens
+  it computes past the kept state it resumes fit `TF_FILL_CUT_IN`, not its whole length; a turn of a 300K-token conversation with 1.5K
+  new tokens now cuts in. A prompt with pictures cuts in when every picture is inside that kept state (no tower run, no rows: the
+  `pictureNeedsRows` test). Unchanged: one cut-in at a time, none into a pass with pictures, and a prompt that needs picture rows waits.
+  The bound stays hard: if the kept state is gone when the pass opens (stale, or no room to move it), dsv41's `fillOpen` refuses the
+  cut-in (`error.FillBusy`) before anything changes, and it waits for the pass in pieces as a long prompt does (it used to be dropped).
+  By **Dick Lai ([laidick](https://github.com/laidick))**, [pull request #95](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/95).
+- README: the front page keeps the performance tables, requirements, quick start and the main settings (246 lines, was 595); the rest moved,
+  unchanged except where it was out of date, to `docs/`: `requirements.md`, `how-it-works.md`, `configuration.md`, `memory-and-safety.md`,
+  `spill-and-kv-sharding.md`, `abliterated.md` and `measurements.md` (which now records the 29 October 2026 checks on the current image).
+- `zig/patches/0035-engram-lead-failure-paths.patch` (always on): Engram prompt reads fail safely with
+  `TF_DS_ENGRAM_LEAD` and without it. A read that fails on one rank only (a disk or memory fault) left that rank out of
+  the layer's collective while the other waited in it; it now ends the pair (`EngramRankFault`, status 75 for the
+  supervisor to restart both ranks). A table shorter than the hasher's row range is refused at start, the follower
+  joins its Engram readers on every exit, an AIO allocation failure records no batch, and `Model.open`, `Pool.init` and
+  `Tables.open` release what they made on failure. A read failure on both ranks now restarts the pair too, instead of
+  failing one request. By **Hector Isaza ([hecisaza](https://github.com/hecisaza))**.
+- The engine pin moves to `fbbc971` (BertholomusAI's `deepseek-v41-zig` tip of 2026-10-23, was `629c524`), with the
+  series rebased onto it: `0002` and `0006` are gone (the engine's `TF_DS_ENGRAM_LEAD` and `3de79d8` do their jobs),
+  twelve patches are adapted to the engine's prompt pass in pieces (`TF_FILL_CHUNKS`, `TF_FILL_CUT_IN`; `start.sh` passes
+  `TF_FILL_*`), and `0034` holds two follow-ups. Details in `zig/patches/README.md`. By **eleata**.
+  Three behaviour changes come with the pin even with every switch off: a DSML call to a tool the request did not
+  offer is now returned as a `tool_calls` entry under the model's own name (`tool_parse.zig`, as #67 asks), so a client
+  that runs call names without checking them against its own tool list should check them; the prompt cache's `tail`
+  rule passes over a kept state within the window's rows of the prompt's end (`prompt_cache.zig` `find`); and prompts
+  with pictures keep and resume states by default, keyed by the pictures' SHA-256 digests (`TF_DS_IMAGE_CACHE=0` turns
+  it off). Also from the engine: a malformed `TF_FILL_*` value is ignored silently (the pass then runs whole), and
+  `TF_DS_SOLO_OVERHEAD` / `TF_DS_NO_COPIES` count as on for any set value other than `0`, an empty one included.
+- `zig/patches/0038-aligned-index-views.patch` (always on): the prompt pass's indexer scores rows in blocks, and a block
+  size that was not a multiple of 16 (137,612 compressed keys gave 121-row blocks) put a later block's views off the
+  16-byte boundary the kit's kernels were captured for: no matching variant, `MissingTritonVariant`. Blocks are now a
+  multiple of 16 rows (a row's scores are its own: no bits change), and a replay cut with an odd first row copies the
+  positions to an aligned buffer. From the 4x recipe's `0005` and `0007` (Mia's AI Lab), carried onto the `fbbc971` pin;
+  a host test for the block size. It may be related to #65 and #36, but that is not shown.
+- `zig/patches/0037-rendezvous-ports-early.patch` (on): rank 0 opens its follower's port before its weights load and takes
+  the connection afterwards. It used to listen only after its own weights had loaded, while the worker retried its
+  connect for a fixed 300 s, so a worker that finished loading more than 300 s before the head (the head reading its
+  weights cold, say) exited with `ConnectFailed`; now it waits in the port's backlog. `TF_DS_CONNECT_S` (default 300)
+  sets that retry window on both ranks; `start.sh` refuses a value that is not 1 to 86400. Host tests: a peer that
+  connects before the accept (also through `Fan`) is linked once rank 0 takes its port, and the setting's parsing; a
+  `scripts/port_test.sh` check that it reaches both ranks. After the 4x recipe's `0035` (Mia's AI Lab), which found it
+  there (its issue #3, diagnosed by shanedertrain).
+- `zig/patches/0036-metrics-cached-prompt-tokens.patch` (always on, issue #58): `/metrics` publishes
+  `prompt_tokens_cached_total`, the prompt tokens of finished requests restored from kept prompt states (they are in
+  `prompt_tokens_total` too), repeated under vLLM's `prefix_cache_hits_total` / `prefix_cache_queries_total`; `/health`
+  carries `prompt_tokens_total`, `cached_tokens_total` (the name sparkDash reads) and `generation_tokens_total`, read
+  together with the `/metrics` counters so a scraper never subtracts a cached count from another moment's prompt count;
+  `/v1/models` names `max_model_len` (the context window; sparkDash's Context tile reads it). Computed prompt tokens
+  are `prompt_tokens_total - cached_tokens_total`. Counters are left out for an engine that keeps no prompt states. The
+  counter and its vLLM names are by **manuel1618 ([manuel1618](https://github.com/manuel1618))**
+  ([pull request #8](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/8) of the 4x recipe, a backport of the TensorFold commit `ce0d9053` by juliankang4), adapted here with
+  `/health` and `/v1/models` added; host tests in `zig/src/server/status_totals_test.zig` and `metrics.zig`.
+- `./stop.sh` exits 1 when a rank could not be stopped or a Spark's containers could not be listed (ssh or `docker ps`
+  failed), and says which Spark it left alone. Before, such a Spark counted as having no container, stop.sh exited 0,
+  and `./start.sh restart` went on to launch a rank while the old one might still hold the GPU's memory. The prepared
+  marker (`scripts/config.sh`, `prepared_state`) now covers the chat template's sha256, `HF_CACHE`, `NFS_PATH`,
+  `NFS_VOLUME` and each `NFS_SERVER`, quotes every field, is swapped in whole, and a state that cannot be computed
+  (the template cannot be hashed) stops `start.sh` instead of comparing equal to a missing marker, which read as "ready".
+  The marker's text changes: the next `./start.sh` on a running pair asks for one `./start.sh restart`. By **[SvangenStudios](https://github.com/SvangenStudios)**
+  ([pull request #4](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/4) of the 4x recipe), adapted to two ranks; offline tests `scripts/test_scripts.py`
+  (fake `ssh` and `docker`, no Spark): 22 of 26 fail on the previous scripts.
+- `tools/validate.py` passes a check only on a real completion: an HTTP error, an `error` object, a reply that is not
+  the assistant's, a tool call without an id, a function name or JSON-object arguments, and a short, empty or non-list
+  `--compare` reference now fail with a message instead of passing or crashing, and an option without a value stops with
+  one. By **[SvangenStudios](https://github.com/SvangenStudios)** ([pull request #5](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/5) of the 4x recipe, without its `TF_DEBUG_PROMPT_FILE` option);
+  offline tests `tools/test_validate.py` (a mock server, 28 tests; 31 checks fail on the previous script).
+- `zig/patches/0030-anthropic-context-management-lenient.patch` (always on): the Anthropic frontend accepts any
+  `clear_thinking_<date>` edit in `context_management` with any `keep`. It accepted only `clear_thinking_20251015` with
+  `keep: "all"`, so a client that clears earlier thinking when the user sends a message mid-conversation (the original
+  `clear_thinking_20250929` with `keep: "none"`, which the cloud API takes) got a non-retryable 400. Other edit types are
+  still refused. By **Maciej Kowalik ([koniaik](https://github.com/koniaik))**, [pull request #71](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/71); a host test in `late_system_test.zig`.
+- `zig/patches/0031-anthropic-system-anywhere.patch` (always on): a `system` turn inside `messages` is accepted anywhere,
+  as on the cloud API. It had to follow a user or system turn and precede an assistant turn or the end, so a client that
+  injects a reminder before the newest user turn got a 400; turn-scoped `clear_at` and per-message `output_config` are
+  still refused. By **Maciej Kowalik ([koniaik](https://github.com/koniaik))**, [pull request #72](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/72); the placement assertion in `late_system_test.zig` now
+  expects the new behaviour.
+- `zig/patches/0032-stream-keepalive-ping.patch` (always on): while a streaming reply waits for the engine and nothing has
+  been sent for 25 s, it sends a keep-alive (`event: ping` on Messages, a `: ping` comment on the OpenAI frontends), so a
+  proxy that closes an idle stream at about 126 s no longer cuts a long cold prefill. Replies are unchanged; a warm
+  prompt sends no ping. By **Maciej Kowalik ([koniaik](https://github.com/koniaik))**, [pull request #76](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/76), measured on a pair behind such a proxy.
+- `zig/patches/0033-graph-cap.patch` (on, `GRAPH_CAP=128`): the CUDA graph cache keeps at most `GRAPH_CAP` captured
+  stretches a rank and destroys the least recently replayed one past it (issue #69). Before, every graph stayed until
+  the process ended, so both ranks' device and host memory grew for days with growing conversations until memguard
+  killed rank 0. Replies are unchanged (`tools/exact.py` 31/31 with an eviction almost every stretch) and decode at the
+  default equals uncapped graphs; `GRAPH_CAP=0` keeps the old behavior. `scripts/port_test.sh` checks that both ranks
+  get the setting. By **E-Zou Shen ([ezoushen](https://github.com/ezoushen))**, [pull request #70](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/70);
+  renumbered 0031 to 0033.
+- `start.sh` compares the two ranks' Engram folders before anything is stopped when the spill tier is on
+  (`port_engram_check`, `scripts/port.sh`). The engine's rank fingerprint covers the folder's regular files by name and
+  size (`zig/patches/0016`, `fingerprint.zig`'s `listing()`), and a Hugging Face snapshot holds symlinks into `blobs/`:
+  with the default empty `HEAD_ENGRAM_DIR` rank 0 listed nothing against the worker's four files, so the pair refused
+  to load with `FingerprintMismatch` in `engram` — after the running server had already been stopped (issue #61). The
+  check refuses before the stop, naming both listings and the fix (`HEAD_ENGRAM_DIR` on a local folder holding the same
+  files, hardlinked: no extra disk, and rank 0 then reads Engram locally); it stays silent while a folder is not there
+  yet, warns when the worker cannot be reached, and does nothing with the tier off (KV sharding alone marks `engram`
+  `shard-only`, `0018`). `scripts/port_test.sh` covers the listing, the refusal and its message, both silent paths and
+  the warning. By **Qingchen Yu ([markyu0401](https://github.com/markyu0401))**,
+  [pull request #64](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/64).
+- `ABLIT=1` on a read-only Hugging Face blob cache: `prepare.sh` gives the overlay's work folder its own writable copy of
+  the checkpoint index (the shards stay hard links), so the graft no longer fails with `PermissionError` when it rewrites
+  the index (issue #42, reported by unitea1992). By **Robert Wojciechowski ([wojo](https://github.com/wojo) on GitHub,
+  [@rwojo](https://x.com/rwojo) on X)**, [pull request #45](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/45);
+  regression test `scripts/test_ablit_index_writable.sh`.
+- Each rank's container log rotates (`LOG_MAX_SIZE`, default `100m`, and `LOG_MAX_FILE`, 3; `LOG_MAX_SIZE=` leaves the
+  docker daemon's settings): the engine writes an access line for every response, so a 1 s monitoring poll grew rank 0's
+  log by ~265k lines a day for as long as it ran (issue #49, reported by eleata). Checked by the `start.sh` dry-run
+  golden test (`scripts/port_test.sh`).
+- README: what one stream reserves out of the pool at admission (`prompt + max_tokens + ROUND_ROWS + 2`, aligned to
+  2,048), with a measurement of four concurrent 500,601-token prompts in a 2,097,152-position pool. By **Maciej Kowalik
+  ([koniaik](https://github.com/koniaik))**, [pull request #56](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/56).
+- `zig/patches/0029-anthropic-budget-default.patch` (always on): the Anthropic frontend accepts `thinking: {"type":
+  "enabled"}` without `budget_tokens`; such a request gets the server's `--thinking-budget` default, as an OpenAI-format
+  request without `thinking_budget` already does (stock refused it: `thinking.budget_tokens must be positive and less than
+  max_tokens`). A `budget_tokens` that is sent is checked and passed on as before (zero, negative, not an integer or not
+  below `max_tokens` is still refused). By **Maciej Kowalik ([koniaik](https://github.com/koniaik))**, [pull request #53](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/53) (sent as `0014`; the refusal of a `budget_tokens` that is sent but invalid kept when ported).
+- `zig/patches/0028-plain-request-text.patch` (always on): a request's own text never becomes a control token (issue #21).
+  The server renders the chat template to text and encodes it with the added vocabulary, so a control token's spelling
+  in request text came back as the token: a tool result holding `<｜User｜>`, a DSML call or `</think>` gave the model a
+  role marker, a call or the end of its thinking. Every string of the request's messages and tools now gets the
+  tokenizer's plain mark inside each such spelling before rendering (`Tokenizer.maskAdded`, `messages.maskControls`), and
+  the encoder drops the mark before the pre-tokenizer. Measured through `/tokenize` on a pair: four prompts whose tool
+  result spells role markers, think tags, a DSML call or the sequence tokens held 30-34 control ids before, 28 after
+  (the template's own); three clean conversations (plain, Unicode, JSON) give identical ids; reply ids unchanged
+  (greedy, seeded temperature 1, thinking, a tool call, a 10K-token prompt); `tools/validate.py` passes (video aside).
+  The output side (`reply_text.splitThinking` reads `</think>` from text) is not changed. The Anthropic `count_tokens` route masks the same way (added when ported). By **[Coinupbtc](https://github.com/Coinupbtc)**, [pull request #43](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/43) (sent as `0013`).
+- `zig/patches/0027-tool-call-prose.patch` (always on): the text a reply writes before its tool calls is the reply's
+  content, without the two newlines that start the calls, as the checkpoint's reference parser reads it
+  (`encoding/encoding.py`, `parse_message_from_completion_text`: the calls start at `\n\n<｜DSML｜ calls`; `render_message`
+  writes `content + "\n\n" + calls` back). A reply without streaming used to return `"content": null` whenever it made
+  calls, so the client never saw the text (in one case a 3,671-character plan) and sent the turn back without it. A
+  streamed reply sent the two newlines as content, so a client that keeps the content as it arrived sent back
+  `text\n\n\n\n<｜DSML｜ calls>`. Measured on a pair: three long tool-calling replies (thinking high, 780-4,757 characters of
+  reasoning, 2,369-3,645 of text) sent back as they streamed now give the next prompt exactly the generated tokens (3 of 3;
+  before: 0 of 3, each diverging right before the calls), and the non-streamed reply's turn sent back as returned does
+  too. Reply ids are unchanged (greedy, seeded temperature 1, thinking, a tool call, a 10K-token prompt). A streamed
+  paragraph break now waits for the next token before it is sent. By **[Coinupbtc](https://github.com/Coinupbtc)**, [pull request #44](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/44) (sent as `0012`).
+- **Rank 0's memory with long prompts:** `zig/patches/0023-server-prepare-memory.patch`, a fix to the base engine after
+  the port's series (also offered alone as its own pull request). A prompt's render and tokenization kept their scratch
+  in the request's memory until the reply ended: a resumed ~948K-token conversation held ~1.3-1.5 GB on rank 0, and
+  eight at once took its MemAvailable from 6 GiB to 0.16 GiB until the memory guard killed it. The tokenizer and the
+  template give their scratch back, a prepare waits while others are in flight and MemAvailable would fall under
+  `TENSORFOLD_PREPARE_FLOOR_GIB` (default 3; `0` off), and a kept-alive connection keeps at most 1 MiB between its
+  requests. Replies are unchanged (`zig build test-golden`). By **Robert Wojciechowski ([wojo](https://github.com/wojo) on GitHub, [@rwojo](https://x.com/rwojo) on X)**.
+- **Port of Robert Wojciechowski's (**[wojo](https://github.com/wojo)** on GitHub, **[@rwojo](https://x.com/rwojo)** on X) GLM-5.3-Flash patches, off by default**
+  ([docs/PORT-RECIPE.md](docs/PORT-RECIPE.md), README "Spill v2 and KV sharding"): the spill tier and its v2 block store
+  with quotas and crash recovery (GLM `0088`/`0110`, PRs #78 and #124, on **[BadAd84](https://github.com/BadAd84)**'s
+  block-tier design, #118), chat continuation (`0111`, #128), KV sharding with prompt borrowing and the ring exchange
+  (`0118`, #152) and the parked-page startup budget (`0119`, #149), ported to the native engine as twelve
+  patches, `zig/patches/0011` to `0022`, one per feature with a header in the GLM recipe's style (each checked with
+  `git apply --check` on a clean `TF_REF` after `0001`-`0010` and the ones before it; the new `scripts/port-patches.sh`
+  exports later engine work on top). **KV sharding builds on `0008`'s pool:** one `POOL` setting; with
+  `KV_SHARD=1` the same pool is cut into one part a Spark, each holding a whole window (empty `POOL`: the pool that
+  needs, 2,101,248 at the 1M window), and each Spark keeps only its part's compressed KV, about half the KV memory a
+  Spark for the same `POOL` (measured at 2,101,248: 1,062 MiB a rank against 1,783 MiB replicated; decode 1-4%
+  slower). Settings `SPILL_GIB`, `SPILL_DIR`, `WORKER_SPILL_DIR`, `SPILL_FLOOR_GIB`, `SPILL_QUOTA_GIB`, `KV_SHARD`,
+  `KV_SHARD_DECODE` and friends, mapped in one place (`scripts/port.sh`) and passed to both ranks alike; each Spark's
+  own spill folder checked on both (local disk, outside the NFS export, the model folders and archives, not
+  root-owned, above the floor) and mounted at `/spill`; a set setting that cannot run refuses the start. With
+  everything off the only change in the docker commands is a `tf.recipe.port=off` label. Also: a broken rank pair
+  ends rank 0 with status 75 instead of hanging it (`0020`; on with two ranks whatever the settings, since it acts only
+  after a failure; `TF_DS_PAIR_BROKEN=degrade` opts out), for a supervisor such as the systemd service below to restart,
+  and `start.sh` hands an exited container to `stop.sh`, which saves its log before it is removed; spill files are
+  handed back to the folder's owner by a minimal container (only the marked folder, root-owned files and directories
+  only, no symlinks, no network, `CHOWN` + `DAC_READ_SEARCH` only); `MIN_AVAIL_GIB` counts parked per-CPU pages
+  (`scripts/memavail.sh`); the end-to-end tools in `tools/` read an API key only from `API_KEY` or `--api-key-file`
+  and never write it to receipts; `ZIG_MIRRORS` for the compiler download. Validated on the pair:
+  replies byte-identical to the stock engine in every configuration; resuming a 237k-token conversation from disk
+  after a restart takes 1.7 s against 118 s recomputed. By **Robert Wojciechowski** ([wojo](https://github.com/wojo) on GitHub, [@rwojo](https://x.com/rwojo) on X), pull request
+  [#30](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/30).
+- The default checkpoint stays EAQ v1 (`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` @ `45ee5d0f`, 39 shards,
+  ~196 GiB); the experimental EAQ v1.1 pack is opt-in with `EAQ_V1_1=1` (`...-EXL3-EAQ-v1.1-2.9-bpw` @ `aee640e2`). v1.1
+  keeps EAQ v1's widths but stores 27 indexer/compressor linears as BF16, so the engine must have the mixed-pack loader.
+  `ABLIT=1` works with the v1 default and is refused when v1.1 is selected. `scripts/test_checkpoint_pin.py` checks both
+  pins. The recorded `tools/exact.py` token hashes are EAQ v1's; v1.1's weights differ, so record a new baseline before
+  comparing replies. EAQ v1.1 support by **Mykhailo Tamarin** ([MykhailoTamarin](https://github.com/MykhailoTamarin)), pull request
+  [#57](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/57) (this entry and the three below; its engine
+  patches rebased after the port's series as `0024`-`0026`).
+- Mixed-pack loader: `zig/patches/0024-mixed-pack.patch` and `zig/patches-inputs/0001-mixed-pack-rank-cache.patch`.
+  The rank-cache planner reads the checkpoint's headers and, for a whole replicated linear stored as a BF16 `.weight`
+  instead of trellis/suh/svh, plans one plain entry. The serving engine loads that entry as a plain BF16 linear and runs
+  it through cuBLAS (`cublas.Blas.linearBf16`, torch's bf16 `nn.Linear`) in decode and prefill, with the exact
+  bf16 -> fp32 widen where the caller wants fp32. EAQ v1.1's 27 linears are 8 `attn.wq_a`, 8 `attn.indexer.wq_b`,
+  4 `attn.compressor.wkv`, 3 `attn.compressor.wgate` and 4 `attn.indexer.wk`; the load prints
+  `mixed pack: 27 float linears`. An EXL3-only pack (EAQ v1) plans no plain entries and runs exactly as before, so the
+  same image serves both. The patch is checked against `TF_REF`/`INPUTS_REF` by `scripts/test_mixed_pack_patch.py`. (#57)
+- BF16 sources widen to the f32 entries the loaders plan: `zig/patches-inputs/0002-widen-bf16.patch` in the rank-cache
+  writer, and `zig/patches/0025-widen-bf16.patch` in the engine's checkpoint reader. EAQ v1.1 (as v1) stores the eight
+  `attn.indexer.weights_proj.weight` tensors as BF16 while both plans ask for f32, so the first rank-cache write stopped
+  with `error: UnsupportedConversion`; the widen is exact (BF16's bits in the high half, zeros below), the loader's
+  `.to(torch.float32)`. `scripts/test_mixed_pack_patch.py` checks both patches. (#57)
+- A mixed pack's plain (cuBLAS) linear runs over a fixed number of rows: `zig/patches/0026-plain-rows.patch` and
+  `TF_DS_PLAIN_ROWS` (default 16, never beyond a round's rows; `0` turns the padding off). cuBLAS picks its kernel and
+  split-K from the GEMM's shape and its rounding follows the pick, so a decode round whose row count changes with the
+  streams or the draft block could change a token's bits. On the pair, without it, drafts-on and drafts-off replies
+  matched 4 of 8 `tools/validate.py` prompts, and its 8-concurrent check matched 4 of 8 with drafts off (6 of 8 with
+  drafts on); with it, the saved replies matched 8 of 8, the 8-at-once check matched 8 of 8 with drafts on and off, and
+  all 31 `tools/exact.py` cases were identical with drafts on vs off. The EXL3 linears are untouched: their kernels
+  compute each row in a fixed order, which is why EAQ v1 kept the same bits across round shapes. (#57)
+
+- Optional `systemd/dsv41-tensorfold.service` and `docs/systemd.md`: a manually configured user service for the existing
+  foreground launcher, with `PREPARE=0`, a 60-second failure restart delay and at most three starts in 30 minutes.
+  Nothing installs or enables it automatically. Unit validation and opt-in transient stub tests cover failure exits,
+  the start limit, successful exit and an explicit stop. Requested by **m-naoki-m**, issue
+  [#32](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/32).
+
+- Document shared-pool residency (#20, **meleesciony**), cached versus computed prefill, and effort/budget limits for recurring reasoning-loop questions (#33, **Lcys**; #37, **koniaik**).
+
+- Bound RDMA idle/nap settings in both the launcher and engine; reject invalid or excessively long sleeps. Added regressions fail on the original #26 parser. The idle back-off is by **MykhailoTamarin**, pull request [#26](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/26).
+- Keep both ranks' pool and RoPE window consistent: raw `TF_DS_POOL` / `TF_DS_WINDOW` exports cannot override the launcher's `POOL` / `CONTEXT` mapping. A regression exercises conflicting exports against both rank settings.
+
+- Repair the default checkpoint pin independently of #38's credential-handling changes: the removed `6d54be4f` revision returns HTTP 404, while `45ee5d0f` resolves with all 39 checkpoint shards. Reported by **ajbmachon** (#36) and **yume-arasaki** (#38). `RUN_HF_PIN_CHECK=1 python3 scripts/test_checkpoint_pin.py` checks the public Hub revision and required files; it fails on the removed pin.
+
+- Reject `ROUND_ROWS` above 16 before starting: the pinned kit has no `_rowmm_parts` specialization above 16, so larger configured rounds could fail with `CudaFailed` (issue [#23](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/23), reported by **Nollio**). CPU regression tests cover the unsupported settings; wider kernels remain under review in #31.
+
+- Check the worker's model/kit/token-map file view before stopping or launching ranks, including cached preparation; reject directories as required files. By **aoeu10**, pull request [#25](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/25), with CPU regression coverage.
+
+- Worker cache cleanup handles login shells that reject unmatched globs; regression tests cover an empty cache and stale-file cleanup. By **mvandergrift**, pull request [#19](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/19).
+
+- `tools/bench.py` uses the port the server actually listens on when neither `--url` nor `API_URL` is given: `PORT` from the
+  environment, then from `scripts/local.sh` (the file the README says to put settings in), then the recipe's 8888. A pair that
+  moved `PORT` no longer gets a page of `Connection refused` from the recipe's own bench. `--url`, `API_URL` and `PORT` keep
+  their precedence. By **yume-arasaki**, pull request [#39](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/39); regression coverage also checks repeated assignments and avoids evaluating shell text.
+- `zig/patches/0008-pool-window.patch` and `POOL` (empty: `CONTEXT`, as before): the shared pool may be larger than the window. A kept prompt holds its extent, so at the default 1,048,576
+  positions three 386K-token conversations cannot all stay resident (issue [#16](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/16) is the picture case of the same
+  placement). The RoPE tables are sized by the window now, not the pool (the kit's tables already hold 1,114,112 rows). The extra KV is host memory: about 0.9 GiB a rank per 1,048,576 positions
+  (`POOL=2097152`: head idle `MemAvailable` 6.76 to 5.71 GiB, lowest during a cold 96K-token prompt 5.89 to 4.49 GiB; worker 8.63 to 7.43 and 8.60 to 7.33). The patch applies on its own. By **ezoushen**, pull request [#10](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/10).
+- `zig/patches/0001` (the prefill indexer split between the two ranks) runs by default in prompt chunks that end at 65,536
+  compressed keys or more (token 131,072), where the indexer's work outgrows the all-gather of its selections; below that the
+  replicated loop runs as before. Cold prefill against the image without it (three alternating pairs, both images built on the
+  head): +4.25% at 256K and +7.46% at 400K; 8K/32K prefill, decode and four streams within 0.9%. Replies keep their bits.
+  `TF_DS_IDX_SPLIT=1` splits every eligible chunk as before, any other value turns it off. By **aaa4xu**, pull request [#35](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/35).
+
+- `zig/patches/0010-rdma-idle-nap.patch` and `RDMA_IDLE_S` / `RDMA_NAP_US` (on by default; recipe 2 s quiet, 500 µs
+  nap; the patch's engine fallback is 100 µs): the RDMA gather's proxy naps once the engine is idle instead of spinning a
+  core on each rank (the logic of [TensorFold PR #27](https://github.com/bertholomus/TensorFold/pull/27), ported to the
+  Zig ring). A decode round's gathers come microseconds apart, so they never see a nap; the first gather after a quiet
+  spell waits at most one nap (0.5 ms at 500 µs). `RDMA_IDLE_S=0` keeps the stock always-spinning proxy for an A/B. The
+  patch applies after 0001, 0002 and 0004-0006; `zig fmt --check` and `zig ast-check` pass. Measured on this pair with
+  `RDMA_NAP_US=100`: the proxy thread used 11.2% (rank 0) and 8.8% (rank 1) over a 20 s window with the lane host idle,
+  against ~100% a rank before. The Zig ring's two CQ polls per wake cost more than PR #27's Python line (3.9-5.2% at
+  100 µs), so the recipe sets 500 µs; the wake rate falls 5x and the proxy should sit near 2% a rank. 2 s is enough that
+  active decode never naps.
+- `prepare.sh`'s "cannot mount ... over NFS" error shows the last four lines of docker's output, not only the last (which was always
+  docker's "Run 'docker run --help'" line, never the reason); the README's NFS section says what to check (issue
+  [#15](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/15), reported by **aoeu10**). The README's memory note now
+  records the 464K-token head kill at `CONTEXT=655360` and keeps the 512K guidance (issue
+  [#17](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/17), reported by **tanchunsiong**).
+- `ABLIT=1`: the drafter drafts again (**sunlinhua-dotcom**, issue [#11](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/11) and
+  [pull request #12](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/12); the same finding, with a second measurement
+  on stock-vs-grafted decode, was reported by **Ye1806431561** in issue [#13](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/13)
+  and pull request [#14](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/14), which relinks the unedited shards to stock instead;
+  #12 is the one taken). The overlay's `apply_mia29_wo_b_graft.py` casts four MTP tensors from F16 to F32 for another
+  engine; this one uploads `mtp.2.confidence_head.proj.weight` as stored and reads it as F16 (`draft.zig`), so from the F32 copy the
+  confidence head computed garbage and the engine drafted 0.2-0.8 tokens a round while acceptance stayed high. `scripts/ablit_stock_dtypes.py`
+  (prepare.sh, after the overlay, and once on a checkpoint prepared before) gives the four tensors stock's F16 bytes back after checking that
+  each is a pure cast (`scripts/test_ablit_stock_dtypes.py`, run in the image, covers the give-back, the untouched hardlinked stock shard, the second run and the refusal); every other tensor, the 104 overlay tensors included, is left as it is, and the checkpoint's headers then match stock's.
+  A checkpoint prepared before this rebuilds both ~106 GB weight files on the next start. **Measured on the pair** (the same F16 bytes written
+  into both ranks' weight files in place; after and stock back to back, same script): ABLIT decode is back at stock's speed, default sampling
+  50.8 -> 68.6 tok/s (stock 69.1, 99%), code 60.8 -> 114.8 (stock 110.8), prose 52.5 -> 70.7 (stock 75.1), structured 48.7 -> 142.1 (stock 137.8),
+  single stream; 4 streams prose 104 -> 134.9 (131.0), code 112 -> 157.4 (155.6); acceptance equal to stock's.
+  The script was run on copies of the real shards 38 and 39: four tensors given back, equal to stock's bytes, the other 9,788 equal to the
+  overlay's, the originals untouched, a second run writes nothing; a tensor that is not a pure cast is refused (exit 1).
+- `start.sh` re-reads the memory available on both Sparks for up to `MIN_AVAIL_WAIT_S` seconds (default 30; 0 reads once) before it
+  refuses a start under `MIN_AVAIL_GIB`. Right after an image build or a large copy the page cache is counted as available only as it
+  is written back: 111.1 to 111.6 GiB was read on a worker a few seconds after a build, 119 GiB once it settled, and the 112 GiB check
+  refused a start the Spark could take. The README's `MIN_AVAIL_GIB` default reads 112, as `scripts/config.sh` has it (it said 109).
+  By **ezoushen**, [pull request #7](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/7).
+- `THINKING_BUDGET` (empty by default): passes `--thinking-budget` to rank 0's `tensorfold-native serve`, so a turn that would spend its whole `MAX_TOKENS` thinking
+  has its think block closed after that many reasoning tokens and the answer continues (a request's own `thinking_budget` wins). Checked on the pair: a budget of 1,500
+  gave about 1.5K reasoning tokens and a finished answer. README: the engine refuses a `top_k` above 56 (`TooManyCandidates`) and `top_k` 0 or -1.
+  By **ezoushen**, [pull request #8](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/8).
+
+- Issues #3 and #2 in the engine (patches, both **off or on as noted, not yet merged**): `zig/patches/0005-prefill-interleave.patch` (**Coinupbtc**,
+  [pull request #5](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/5)) gives the streams already live decode rounds and their cancels between the
+  chunks of a long prompt pass, `PREFILL_INTERLEAVE_MS` (default 0: off); `0006-image-prompt-cache.patch` lets a prompt with pictures resume and keep prompt states,
+  keyed by the pictures' content (on; `TF_DS_IMAGE_CACHE=0` turns it off). The patches apply in order on the pin, and the engine's host tests pass with all five (21/21 steps).
+  **Measured on the pair** (2026-10-19, image `exl3-tp2-8eb5919ff0a4`, interleave 250 ms): a 120K-token cold prompt no longer freezes a decoding stream (longest gap 1.3 s, was
+  90 s; the prompt takes 99 s, was 91 s) and a cancel is answered 0.74 s after the client leaves, inside the other prompt's pass; a conversation with a picture resumes
+  26,624 of 27,142 tokens on turn 2 (0.8 s, cold 14 s) and another picture with the same text stays cold; `tools/exact.py`: 31 of 31 cases IDENTICAL to the previous
+  image (4 concurrent equal to the 4 solo, resumes, 100K prompt). `PREFILL_INTERLEAVE_MS` defaults to 250 (0: off).
+  An earlier version of 0005 written here was dropped for the pull request's, which joins the Engram read-ahead only when another stream wants a round.
+- memguard is looser (issue #4): the default floor goes from 4 to 2.5 GiB and a kill needs the memory to stay under it for `MEMGUARD_HOLD_S` (4)
+  seconds without once coming back over it; under `MEMGUARD_HARD_GIB` (1) in two samples 0.25 s apart it still kills at once. A dip that
+  recovers is logged with its length and lowest value, not killed. Measured here: a 120K-token cold prompt beside a decoding stream took
+  the head to 3.3 GiB, over the old 4 GiB floor. The decision logic was tested with a fake `/proc/meminfo` and a stub `docker` (a dip that
+  recovers, a sustained dip, a crash under the hard floor, flapping); no rank was killed or spared by it on the pair yet.
+- Issues [#2](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/2),
+  [#3](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/3),
+  [#4](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/4) (reported by lukemdanastasi): `TF_REF` moves from
+  `3ff3b2ac` to `629c524` (the branch tip of 2026-10-19). It brings `9f82099` (a long prompt pass lets streams near their
+  `max_tokens` finish before the next pass; kept prompts hold their extent), `629c524` (a shared prefix no longer stales the first
+  conversation's kept states) and the template and JSON-writer fixes. `zig/patches/0003` (cache placement) is removed: the engine does this
+  itself now and the patch no longer applies. Image `tensorfold-dsv41:exl3-tp2-bd95cdfc712d`; the engine's host tests pass with patches 0001, 0002 and 0004
+  applied (`zig build test`: 21/21 steps, 221/221 tests). **Served on the pair** (2026-10-19, `tools/smoke.py` passes): cold prompts of 131K and 262K
+  tokens prefill at 1,608 and 1,868 tok/s; `tools/prompt_reuse.py` resumes 99-100% of a 159K and a 261K-token history after another
+  conversation's request (1.5-1.9 s a turn). `MemAvailable` on the head (6.5 GiB after the load) fell to 4.9 GiB at 159K, 4.2 GiB at 261K and
+  **3.3 GiB** while a 120K-token cold prompt prefilled beside a decoding stream: under the default 4 GiB `MEMGUARD_GIB` (this pair runs 2.5).
+  Issue #3 is **not** helped by the pin: that decoding stream got no token for 90.1 s while the other prompt prefilled (16 tokens in 90 s). Not fixed, because they are engine behaviour: prompts with images run whole and keep nothing (#2); a prompt pass runs
+  to completion before other streams decode and a cancel waits for it (#3, only the tip's narrow mitigation applies).
+  For #4 `start.sh` now reports `MemAvailable` on both Sparks after the load and warns when it is within 3 GiB of `MEMGUARD_GIB`, and the
+  README says what holds the memory above the floor (nothing at run time) and what to do on a shared head.
+- First version: DeepSeek-V4.1-Flash-1017 EXL3 2.9 bpw on two DGX
+  Sparks, TensorFold's native Zig engine with BertholomusAI's `dsv41` family (`deepseek-v41-zig` @ `3ff3b2ac`), their kit
+  (`abe07c7`) and their weight-file tool (`deepseek-v41-zig-tp4` @ `5940208`). Scripts adapted from the GLM-5.3-Flash
+  recipe. Not served yet: see the README's Status.
+- From the GLM-5.3-Flash recipe: the node and NFS helpers, `stop.sh`, the start banner, the layered settings,
+  `scripts/zig_flags.py` (run by `start.sh` against the image's `capabilities --json` before anything is stopped),
+  `scripts/publish-image.sh` and the registry pull, the API checks in `tools/` (`toolcheck.py`, `needle.py`,
+  `end_of_turn.py`, `anthropiccheck.py`), the Hermes Agent page and the `.github` templates. Not ported, because they read
+  the GLM Python engine's `/health` counters or its prompt cache, patches or settings: `tools/hermes_benchmark.py`,
+  the pool, kept-state, display-KV and CPU/GPU tests, the spill tier, `SHARED_PREFIX`, the three and four Spark scripts,
+  and the Ablit weights. (`tools/prompt_reuse.py` is ported since, with its cached-token lookup adapted.)
+- `model/chat_template.jinja` writes each piece of the prompt out as it is made instead of adding it to one growing
+  string (fix by hashd1ve, issue #1): rank 0's host memory no longer grows with messages x prompt length (40K tokens in
+  2,000 messages: +1,555 MiB before, +244 MiB after, as the issue measured). The rendered prompt is identical (3,000 random
+  conversations compared on jinja2).
+- `stop.sh` counts running requests from the native server's `/health` (`live.connections`).
+- Served and measured on one pair of Sparks (README, Status). With sparkDash's real prompts:
+  prefill ~2,140-2,180 tok/s from 8K to 64K prompts (2,000 at 256K), decode 74.9 tok/s (prose) and 109.9 tok/s
+  (code) for one stream, 130.0 and 155.5 tok/s for four. `tools/bench.py`'s random-word prompts give less decode (55-61 tok/s, 113-117 for four): the drafter
+  cannot predict them.
+- Both GPUs must share one clock ceiling: a Spark locked at 1,800 MHz against 2,200 MHz on the other cost ~3-6% of prefill
+  and ~3% of decode (TP=2 meets twice a layer, so the slower GPU sets the pace).
+- Rank 0 reads Engram's tables from local disk (`HEAD_ENGRAM_DIR`): over NFS a random read took ~940 us against ~90 us
+  locally, and prefill was ~690-890 tok/s instead of ~1,500-2,000.
+- Memory safety: `scripts/memguard.sh` (kills a rank's container under `MEMGUARD_GIB`), the `MIN_AVAIL_GIB` preflight, setup
+  stops a running server before it builds or downloads, and `HEAD_ENGRAM_DIR` is checked (both shards, exact sizes) before
+  anything starts.
+- `HEAD_NFS_SERVER` / `HEAD_NFS_VOLUME`: rank 0 reads the checkpoint over NFS through a docker volume (sshfs does not work:
+  it lists files as type "unknown" and the engine skips them).
+- `API_KEY=1`: an opt-in API key (off by default; the API is open on the network otherwise).
+- `tools/bench.py`, `tools/smoke.py` and `tools/prompt_reuse.py`.
+- Engine patches in `zig/patches/` (off by default; bit-identical to the unpatched image on 31 of 31 prompts): prompt-cache placement
+  (`TF_DS_CACHE_PLACEMENT=1`, **on**: a resumed turn no longer misses the cache because another conversation's kept rows were in
+  the way), a second Engram AIO ring (`TF_DS_ENGRAM_LANES=2`, off: 1.5-2.6% slower) and a prefill indexer row split
+  (`TF_DS_IDX_SPLIT=1`, off: no measurable gain). `tools/exact.py` records and compares replies.
+- `zig/patches/0004-call-gate.patch`: the engine enforces `tool_choice` `"required"` and a named function (taken from the spark1/spark2
+  deployment's copy; built into the running image `exl3-tp2-7c9bf5d36350`: required, named, streaming and thinking-on requests
+  return valid tool calls, auto/none/absent are unchanged).
+- `RANK1_PROFILE` (rank 1 `--profile`); both GPUs must share one clock ceiling; each Spark can run from a local copy of the
+  cache (no NFS), with `PREPARE=0`.
+- `zig/patches/0064-dsml-opener-short-payload.patch` (always on): a tool-call block (`<tool_call>`, `<|tool_call>` or
+  `<x:tool_call>`) whose payload opens with a DSML opener but is shorter than that opener and its closer together made
+  the parser cut both from it, a slice past the payload's start; a safety-checked build panics there, and the served
+  build has no such checks and reads out of bounds. Such a payload now reads as no DSML block, and the block is handled
+  as any other tool-call block that is not a call. Every payload long enough parses exactly as before: the guard returns
+  the same slice. Tests in `zig/src/server/tool_parse_test.zig` and, end to end through the chat, Responses and
+  Messages routes, `zig/src/server/dsml_stream_test.zig`. The same fix as `0053` of the 4-Spark recipe
+  ([pull request #50](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/50)). By **Hector Isaza ([hecisaza](https://github.com/hecisaza))**.
+- `zig/patches/0065-dsml-value-holds-closer.patch` (always on): DeepSeek-V4.1 writes DSML parameter values unescaped, so
+  a value can hold its block's own closer (a file about DSML). The parser ended the block at that closer, inside the value:
+  the call was lost and the tags after the value reached the reply's text. The parse now reads a reply two ways,
+  its blocks ended at their first closer and ended past any closer inside a parameter value, and takes the second
+  reading only when it gives more calls after the call limit, so the reading taken never has fewer calls; on a tie, and
+  for a block it cannot read, the first closer ends the block as before, and a reply whose blocks read the same both ways
+  parses exactly as before. `TENSORFOLD_TOOL_STREAM` (read at startup) picks how a stream with tools sends the calls.
+  `live`, the default, keeps `0048`'s live streaming (a call's header when its invoke name is whole, string values as
+  they decode): at a closer inside a value the stream sends the value up to that closer, waits until the text says where
+  the block ends and streams the rest of the value, and completes such a block's calls when the reply ends, only if the
+  whole reply's parse returns exactly those calls (otherwise they stay open). A stream that hits `max_tokens` ends as
+  `length` (Messages `max_tokens`, Responses `incomplete`) whatever calls it sent. A reply cut inside a call or a
+  misformatted block can still leave a partial call, as before this patch.
+  `hold` sends the prose up to the first tool-call opener and, when the reply ends, the rest of the content and the
+  calls the whole reply has (the 4-Spark recipe's streaming): no partial calls, at the cost of the call's first bytes
+  arriving at the reply's end. On a pair, The Grill's streamed fixed-tool step (a 41-token call): first tool bytes
+  587/592 ms live, 813 ms hold (main 599 ms); a 14,896-character Write's first bytes at 0.8 s live, 45.7 s hold. In
+  both modes the keep-alive ping counts the silence the client hears, and `/v1/responses` streams get it too; requests
+  without tools and non-streamed replies are the same in both. Tests in `zig/src/server/tool_parse_test.zig`,
+  `dsml_stream_test.zig` (the chat, Responses and Messages routes, every two-round split, replies cut by `max_tokens`,
+  an end token or a stop string), `dsml_fuzz_test.zig` (6,000 random replies whose values hold the closer stream the
+  parse's calls byte for byte) and `dsml_hold_test.zig` (`hold` against the hold-only build, event for event). The same
+  parse as `0052` of the 4-Spark recipe
+  ([pull request #49](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/49)); the
+  live streaming is `0048`, by **[nuk3s](https://github.com/nuk3s)**. By **Hector Isaza ([hecisaza](https://github.com/hecisaza))**.
+- `zig/patches/0066-load-prefetch.patch` (`TF_DS_LOAD_PREFETCH`, on; `0` turns it off): the rank cache is read ahead of
+  the weight loader. The loader reads the entries it does not read as a span one at a time, in file order, each read
+  waiting on the disk; eight threads now `pread` those parts of the file in 32 MiB chunks up to 4 GiB past the loader's
+  furthest read and drop the bytes, so the loader's own reads come from the page cache. The weights are unchanged.
+  This engine reads each layer's expert entries whole with direct reads, which the page cache does not serve, so the
+  read-ahead skips them, and the gain is smaller than on the 4-Spark recipe: on a pair, each rank's weight file evicted
+  from the page cache before each of three cold starts, rank 0 loaded in 34.9 s on average against 36.5 s without the
+  patch (36.8 s with `TF_DS_LOAD_PREFETCH=0`); greedy replies identical, prefill, decode and The Grill's tool step
+  unchanged. A `pread` cannot be interrupted, so on a hard-mounted NFS file an outage would hold the load's end until the
+  read returns; the recipe reads its weight files from local disk. Tests in `zig/src/families/dsv41/weights.zig` (the
+  plan; the threads read every planned byte before the loader, which reads the same bytes; the lead holds them back
+  until the loader's reads move it; finish while they wait; a chunk past the file's end; a read that fails). The 4-Spark
+  recipe's `0046` ([pull request #20](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/20)),
+  by **[shalk3](https://github.com/shalk3)**; ported by **Hector Isaza ([hecisaza](https://github.com/hecisaza))**.
+- `zig/patches/0067-orphan-dsml-closer-diagnostic.patch` (always on): a reply whose whole answer is DSML closing tags (both
+  spellings) and whitespace, with tools offered, gets `tensorfold.tool_parse_warning: "orphan_dsml_closers"` in the whole
+  reply, in a chat stream's finish chunk and in a `/v1/responses` stream's final response (Messages carries no
+  `tensorfold` fields), and a log line with the reply id. Diagnostic only: content, token ids, usage and the finish reason
+  are unchanged, no call is invented and no retry started. The check reads the answer the finish parses (after the think
+  split, or the Harmony split with thinking off), which for such a reply holds no opener, so the parse returns no call in
+  either `TENSORFOLD_TOOL_STREAM` mode. On a pair, ordinary and tool-call replies logged no warning. Tests in
+  `zig/src/server/output_diagnostics.zig` and `zig/src/server/dsml_stream_test.zig` (the three routes, live and hold,
+  whole and streamed, thinking on and off, with and without tools, ended by the end token or cut by `max_tokens`, and
+  Harmony answers: every reply the same with and without the diagnostic once ids and times are set aside). `0043` of the
+  4-Spark recipe ([pull request #32](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/32)),
+  by **[SvangenStudios](https://github.com/SvangenStudios)**; ported by **Hector Isaza ([hecisaza](https://github.com/hecisaza))**.
+- `zig/patches/0068-rdma-proxy-cpus.patch` (off unless set): `TF_DS_RDMA_CPUS` pins the RDMA ring's proxy thread to one
+  CPU. The proxy busy-polls while the ranks decode and holds a core at 100%; unset, it keeps the affinity it inherits, as
+  before. The value is read as on the 4-Spark recipe, `a,b,c` in the four-node order; the pair's one proxy takes the
+  first, so `TF_DS_RDMA_CPUS=0` pins it to CPU 0 (on a GB10, CPUs 0-4 and 10-14 are Cortex-A725 at 2.8 GHz, 5-9 and 15-19
+  Cortex-X925 at 3.9 GHz). A word that is not a CPU number, or a CPU the kernel refuses, leaves the proxy unpinned with no
+  message. The proxy thread is named `tf-rdma-proxy`, so `ps -L` shows it and `taskset -pc <tid>` shows where it runs.
+  The main thread is not pinned. `start.sh` forwards `TF_DS_*` to both ranks, so `export TF_DS_RDMA_CPUS=0` in
+  `scripts/local.sh` is enough. On a pair, one run per setting under a four-stream load, the proxy pinned to a
+  Cortex-A725 core showed no large temperature change (the thread that drives the GPU also holds an X925 core at 100%),
+  so the default stays unpinned. Tests in `zig/src/families/dsv41/rdma_env.zig` and `rdma.zig`. The setting comes from
+  `0001` of the 4-Spark recipe, by Mia's AI Lab, after **[making](https://github.com/making)**'s measurement there
+  ([#40](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/issues/40)): 59-67 °C pinned
+  against 70-81 °C unpinned with three proxies on a four-GB10 ring, no throughput change. Ported by **Hector Isaza
+  ([hecisaza](https://github.com/hecisaza))**.

@@ -1,0 +1,13 @@
+scripts/local.sh
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.npz
+*.safetensors
+*.xnt
+*.xnf8
+*.bin
+*.key
+*.pem
+*.log
+*.tmp

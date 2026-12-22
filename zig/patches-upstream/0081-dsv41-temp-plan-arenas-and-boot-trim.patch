@@ -1,0 +1,84 @@
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..39603766 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -172,9 +172,11 @@ pub const Batch = struct {
+         const k = f.kv orelse return error.RowsNeedPool;
+         // the row table is Batch's own buffer: Runner.bind leaves an external role alone (its address set in init)
+         try f.runner.external(rowmode.table_role, 0);
+-        const a = f.arena.allocator();
+         for (rowtab.buckets) |R| {
+             if (R > cap) break;
++            var ta = std.heap.ArenaAllocator.init(f.gpa);
++            defer ta.deinit();
++            const a = ta.allocator();
+             const cs = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), R, f.opts.limit - R, true);
+             try p.add(try rowmode.transform(a, cs, R, .{ .slots = nslots, .rmax = cap, .pts = k.slot.max_pages }));
+         }
+diff --git a/zig/src/families/deepseek_v41/boot_mem.zig b/zig/src/families/deepseek_v41/boot_mem.zig
+index be686b30..b57267e7 100644
+--- a/zig/src/families/deepseek_v41/boot_mem.zig
++++ b/zig/src/families/deepseek_v41/boot_mem.zig
+@@ -144,15 +144,19 @@ pub const Trace = struct {
+         });
+     }
+ 
+-    /// glibc's free heap returned to the system, logged as RssAnon before and after (a no-op without glibc).
++    /// glibc's free heap returned to the system; always runs on Linux at end of boot, logged when tracing.
+     pub fn trim(t: *const Trace) void {
+         if (@import("builtin").os.tag != .linux) return;
+-        if (!t.on) return;
+-        const f = malloc_trim orelse return log.info("boot trace: malloc_trim: not in this libc", .{});
+-        const before = procField("/proc/self/status", "RssAnon:");
++        const f = malloc_trim orelse {
++            if (t.on) log.info("boot trace: malloc_trim: not in this libc", .{});
++            return;
++        };
++        const before = if (t.on) procField("/proc/self/status", "RssAnon:") else null;
+         _ = f(0);
+-        const after = procField("/proc/self/status", "RssAnon:");
+-        log.info("boot trace: malloc_trim: RssAnon {d:.3} -> {d:.3} GiB", .{ gib(before), gib(after) });
++        if (t.on) {
++            const after = procField("/proc/self/status", "RssAnon:");
++            log.info("boot trace: malloc_trim: RssAnon {d:.3} -> {d:.3} GiB", .{ gib(before), gib(after) });
++        }
+     }
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index f3f6b2ee..440e801d 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -373,13 +373,21 @@ pub const Model = struct {
+         var bp = try m.f.plan(buckets[0..nb]);
+         // the pass ingests a prompt's prefilled tail in one call (the drafter's window) with the own prefill
+         const ingest_rows: u32 = if (o.own_prefill) @max(nb, m.cfg.window) else nb;
+-        if (o.drafts) try dspark_gpu.GpuPass.plan(m.f.arena.allocator(), &m.f, &bp, ingest_rows);
++        {
++            var plan_arena = std.heap.ArenaAllocator.init(gpa);
++            defer plan_arena.deinit();
++            if (o.drafts) try dspark_gpu.GpuPass.plan(plan_arena.allocator(), &m.f, &bp, ingest_rows);
++        }
+         if (o.own_prefill) try m.f.planPrefill(&bp, @intCast(m.f.opts.prefill_rows));
+         if (m.slots > 1) try batch.Batch.plan(&m.f, &bp, m.slots, rows_cap);
+         // TF_DSV41_SLOT_DRAFTS=1: DSpark over every live slot (off: drafts are refused with several slots)
+         const slot_drafts = o.drafts and m.slots > 1 and (try dspark_rows.enabled());
+         const group = if (slot_drafts) try dspark_rows.groupFromEnv(m.cfg.dspark_block) else 1;
+-        if (slot_drafts) try dspark_slots.SlotPass.plan(m.f.arena.allocator(), &m.f, &bp, m.slots, group);
++        {
++            var plan_arena = std.heap.ArenaAllocator.init(gpa);
++            defer plan_arena.deinit();
++            if (slot_drafts) try dspark_slots.SlotPass.plan(plan_arena.allocator(), &m.f, &bp, m.slots, group);
++        }
+         if (m.f.kv) |k| try k.bind(&m.runner, &bp);
+         // TF_DSV41_STREAM_LAZY: the stream top-k's scratch out of the plan, allocated by the prompts that stream
+         if ((try longpf.lazyEnv())) if (bp.sizes.fetchOrderedRemove(longpf.lazy_role)) |kv| {
+@@ -410,6 +418,8 @@ pub const Model = struct {
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+         const want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
+         try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, want, &m.runner, &m.f, &m.driver);
++        // release the 64 MiB pinned boot upload stage now that forms and RoPE are uploaded
++        try m.f.uploads.close();
+         tr.step("l2pf and rope", cuda.usage(false));
+         const ehb = try cwd.readFileAllocOptions(io, try std.fs.path.join(a, &.{ assets, asset_names.token_map }), a, .limited(1 << 26), .@"4", null);
+         m.host = try eh.Host.load(ehb, m.cfg.engram_heads, m.cfg.engram_pad, m.cfg.engram_vocab, &m.lbuf);

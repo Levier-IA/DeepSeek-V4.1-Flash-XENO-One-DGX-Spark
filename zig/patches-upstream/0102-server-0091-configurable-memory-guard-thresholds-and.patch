@@ -1,0 +1,216 @@
+From f28db9e6163d9a3a841eeb679c90671d728d82f6 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:07:00 +0200
+Subject: [PATCH 102/102] server(0091): configurable memory-guard thresholds
+ and cached NaN-safe SSE pacer
+
+---
+ zig/src/platform/environment_dsv41_rules.zig |   6 +
+ zig/src/server/chat_generation.zig           |  24 +++-
+ zig/src/server/pressure.zig                  | 121 ++++++++++++++++++-
+ 3 files changed, 140 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 75bcfcca..8ebaed9b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -100,6 +100,12 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_WS_SHARE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_4K_KEEP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MEMORY_GUARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MEMORY_GUARD_WARN_MIB", .scope = .dsv41, .kind = .u64, .forms = "whole MiB (warn > protect > drain > critical)" },
++    .{ .name = "TF_DSV41_MEMORY_GUARD_PROTECT_MIB", .scope = .dsv41, .kind = .u64, .forms = "whole MiB (warn > protect > drain > critical)" },
++    .{ .name = "TF_DSV41_MEMORY_GUARD_DRAIN_MIB", .scope = .dsv41, .kind = .u64, .forms = "whole MiB (warn > protect > drain > critical)" },
++    .{ .name = "TF_DSV41_MEMORY_GUARD_CRITICAL_MIB", .scope = .dsv41, .kind = .u64, .forms = "whole MiB (warn > protect > drain > critical)" },
++    .{ .name = "TF_DSV41_MEMORY_GUARD_HYSTERESIS_MIB", .scope = .dsv41, .kind = .u64, .forms = "whole MiB exit hysteresis band" },
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index e0b03716..cbfda790 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -117,15 +117,27 @@ pub const Generation = struct {
+         const raw = std.c.getenv(name) orelse return default;
+         const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+         if (v.len == 0) return default;
+-        return std.fmt.parseFloat(f64, v) catch default;
++        const parsed = std.fmt.parseFloat(f64, v) catch return default;
++        return if (std.math.isFinite(parsed)) parsed else default;
+     }
+ 
++    var pace_cfg_cached: PaceCfg = .{ .enabled = true, .min_ms = 6.0, .max_ms = 24.0, .hold_ms = 35.0 };
++    var pace_cfg_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=ready
++
+     fn paceCfg() PaceCfg {
+-        const on = envFlag("TF_SSE_PACE", true);
+-        const min_ms = @max(1.0, envFloat("TF_SSE_PACE_MIN_MS", 6.0));
+-        const max_ms = @max(min_ms, envFloat("TF_SSE_PACE_MAX_MS", 24.0));
+-        const hold_ms = @max(0.0, envFloat("TF_SSE_PACE_HOLD_MS", 35.0));
+-        return .{ .enabled = on, .min_ms = min_ms, .max_ms = max_ms, .hold_ms = hold_ms };
++        if (pace_cfg_state.load(.acquire) != 2) {
++            if (pace_cfg_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
++                const on = envFlag("TF_SSE_PACE", true);
++                const min_ms = @max(1.0, envFloat("TF_SSE_PACE_MIN_MS", 6.0));
++                const max_ms = @max(min_ms, envFloat("TF_SSE_PACE_MAX_MS", 24.0));
++                const hold_ms = @max(0.0, envFloat("TF_SSE_PACE_HOLD_MS", 35.0));
++                pace_cfg_cached = .{ .enabled = on, .min_ms = min_ms, .max_ms = max_ms, .hold_ms = hold_ms };
++                pace_cfg_state.store(2, .release);
++            } else {
++                while (pace_cfg_state.load(.acquire) != 2) std.atomic.spinLoopHint();
++            }
++        }
++        return pace_cfg_cached;
+     }
+ 
+     fn eos(g: *const Generation, t: u32) bool {
+diff --git a/zig/src/server/pressure.zig b/zig/src/server/pressure.zig
+index 3fd35671..fa7978f0 100644
+--- a/zig/src/server/pressure.zig
++++ b/zig/src/server/pressure.zig
+@@ -57,6 +57,105 @@ pub fn parseMemAvailableMib(text: []const u8) ?u64 {
+ }
+ 
+ var current_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.normal));
++var cached_thresholds: Thresholds = .{};
++var cached_enabled: bool = true;
++var config_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=ready
++
++fn ensureConfig() void {
++    if (config_state.load(.acquire) == 2) return;
++    if (config_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
++        initConfig();
++        config_state.store(2, .release);
++        return;
++    }
++    while (config_state.load(.acquire) != 2) std.atomic.spinLoopHint();
++}
++
++/// Validates and constructs thresholds from optional MiB overrides (critical < drain < protect < warn).
++/// Returns null if any ordering constraint is violated.
++pub fn resolveThresholds(warn: ?u64, protect: ?u64, drain: ?u64, critical: ?u64, hysteresis: ?u64) ?Thresholds {
++    const def: Thresholds = .{};
++    const w = warn orelse def.warn_enter_mib;
++    const p = protect orelse def.protect_enter_mib;
++    const d = drain orelse def.drain_enter_mib;
++    const c = critical orelse def.critical_enter_mib;
++    if (!(c < d and d < p and p < w)) return null;
++    if (hysteresis) |h| {
++        return .{
++            .warn_enter_mib = w,
++            .warn_exit_mib = w +| h,
++            .protect_enter_mib = p,
++            .protect_exit_mib = p +| h,
++            .drain_enter_mib = d,
++            .drain_exit_mib = d +| h,
++            .critical_enter_mib = c,
++            .critical_exit_mib = c +| h,
++        };
++    }
++    const wh = def.warn_exit_mib - def.warn_enter_mib;
++    const ph = def.protect_exit_mib - def.protect_enter_mib;
++    const dh = def.drain_exit_mib - def.drain_enter_mib;
++    const ch = def.critical_exit_mib - def.critical_enter_mib;
++    return .{
++        .warn_enter_mib = w,
++        .warn_exit_mib = w +| wh,
++        .protect_enter_mib = p,
++        .protect_exit_mib = p +| ph,
++        .drain_enter_mib = d,
++        .drain_exit_mib = d +| dh,
++        .critical_enter_mib = c,
++        .critical_exit_mib = c +| ch,
++    };
++}
++
++fn initConfig() void {
++    const env = @import("sys").environment;
++    if (env.rawText("TF_DSV41_MEMORY_GUARD")) |v| {
++        const t = std.mem.trim(u8, v, " \t\r\n");
++        if (std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) {
++            cached_enabled = false;
++            std.log.info("memory pressure guard: disabled (TF_DSV41_MEMORY_GUARD={s})", .{t});
++            return;
++        }
++    }
++    const names = .{
++        "TF_DSV41_MEMORY_GUARD_WARN_MIB",
++        "TF_DSV41_MEMORY_GUARD_PROTECT_MIB",
++        "TF_DSV41_MEMORY_GUARD_DRAIN_MIB",
++        "TF_DSV41_MEMORY_GUARD_CRITICAL_MIB",
++        "TF_DSV41_MEMORY_GUARD_HYSTERESIS_MIB",
++    };
++    var any_set = false;
++    var bad_parse = false;
++    var vals: [5]?u64 = .{ null, null, null, null, null };
++    inline for (names, 0..) |nm, i| {
++        if (env.rawText(nm)) |raw| {
++            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++            if (trimmed.len > 0) {
++                any_set = true;
++                vals[i] = std.fmt.parseInt(u64, trimmed, 10) catch blk: {
++                    bad_parse = true;
++                    break :blk null;
++                };
++            }
++        }
++    }
++    if (any_set) {
++        if (!bad_parse) {
++            if (resolveThresholds(vals[0], vals[1], vals[2], vals[3], vals[4])) |th| {
++                cached_thresholds = th;
++            } else {
++                std.log.warn("memory pressure guard: invalid threshold ordering (need critical < drain < protect < warn); keeping defaults", .{});
++            }
++        } else {
++            std.log.warn("memory pressure guard: invalid TF_DSV41_MEMORY_GUARD_*_MIB override; keeping defaults", .{});
++        }
++    }
++    const th = cached_thresholds;
++    std.log.info("memory pressure guard: enabled (warn={d} protect={d} drain={d} critical={d} MiB)", .{
++        th.warn_enter_mib, th.protect_enter_mib, th.drain_enter_mib, th.critical_enter_mib,
++    });
++}
+ 
+ pub fn readMemAvailableMib(io: std.Io) ?u64 {
+     const file = std.Io.Dir.cwd().openFile(io, "/proc/meminfo", .{}) catch return null;
+@@ -71,14 +170,14 @@ pub fn readMemAvailableMib(io: std.Io) ?u64 {
+ }
+ 
+ /// Admission gate called before video expansion and prefill.
+-/// Controlled by TF_DSV41_MEMORY_GUARD (default 1 = enabled).
++/// Controlled by TF_DSV41_MEMORY_GUARD (default 1 = enabled) and optional
++/// TF_DSV41_MEMORY_GUARD_{WARN,PROTECT,DRAIN,CRITICAL,HYSTERESIS}_MIB overrides.
+ pub fn admit(io: std.Io, cx: *Cx) errors.Refused!void {
+-    const raw = @import("sys").environment.rawText("TF_DSV41_MEMORY_GUARD");
+-    const enabled = if (raw) |v| !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "off")) else true;
+-    if (!enabled) return;
++    ensureConfig();
++    if (!cached_enabled) return;
+     const avail_mib = readMemAvailableMib(io) orelse return;
+     const prev: State = @enumFromInt(current_state.load(.acquire));
+-    const next = transition(prev, avail_mib, .{});
++    const next = transition(prev, avail_mib, cached_thresholds);
+     if (next != prev) {
+         current_state.store(@intFromEnum(next), .release);
+         std.log.warn("memory pressure guard: {s} -> {s} ({d} MiB available)", .{ @tagName(prev), @tagName(next), avail_mib });
+@@ -129,3 +228,15 @@ test "pressure: 5-state hysteresis escalation and recovery" {
+     st = transition(st, 4200, th);
+     try std.testing.expectEqual(State.normal, st);
+ }
++
++test "pressure: resolveThresholds validates ordering and hysteresis" {
++    const custom = resolveThresholds(4096, 3072, 2048, 1536, 512).?;
++    try std.testing.expectEqual(@as(u64, 4096), custom.warn_enter_mib);
++    try std.testing.expectEqual(@as(u64, 4608), custom.warn_exit_mib);
++    try std.testing.expectEqual(@as(u64, 1536), custom.critical_enter_mib);
++    try std.testing.expectEqual(@as(u64, 2048), custom.critical_exit_mib);
++    // Out-of-order or equal rejected
++    try std.testing.expectEqual(@as(?Thresholds, null), resolveThresholds(3000, 3000, 2000, 1000, null));
++    try std.testing.expectEqual(@as(?Thresholds, null), resolveThresholds(2000, 3000, 2500, 1000, null));
++    try std.testing.expectEqual(@as(?Thresholds, null), resolveThresholds(4000, 3000, 2000, 2500, null));
++}
+-- 
+2.43.0
+

@@ -1,0 +1,20 @@
+# Optional user service. Copy to ~/.config/systemd/user/ and set WorkingDirectory to your checkout path.
+# Uses systemd/supervise.sh to wait for Docker on cold boot and adopt an already-running container.
+# Stop via `systemctl --user stop dsv41-tensorfold` (not ./stop.sh directly).
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 TensorFold on One DGX Spark
+StartLimitIntervalSec=30min
+StartLimitBurst=3
+
+[Service]
+Type=simple
+# Replace this with the absolute checkout path (quote paths containing spaces).
+WorkingDirectory=/absolute/path/to/recipe
+ExecStart=/usr/bin/bash ./systemd/supervise.sh
+ExecStop=/usr/bin/bash ./stop.sh
+Restart=on-failure
+RestartSec=60s
+TimeoutStopSec=120s
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,23 @@
+DeepSeek-V4.1-Flash-1214 DERISKED XENO on One DGX Spark
+Copyright 2026 Levier-IA
+
+This project's own XENO integration patches, scripts, benchmarks,
+and documentation are licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project builds on third-party work that retains its own license:
+
+TensorFold
+  https://github.com/ashhart/TensorFold
+  Copyright 2026 TensorFold contributors. Apache License, Version 2.0.
+
+DeepSeek-V4.1-Flash-1214 EXL3 on One DGX Spark
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark
+  Copyright 2026 MiaAI-Lab. Apache License, Version 2.0.
+
+DeepSeek-V4.1-Flash-1214 (base model, Engram tables, and reference vision code)
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+  Copyright (c) 2023-2026 DeepSeek. MIT License.
+
+XENO Lossless BF16/FP8 Codec
+  https://github.com/bahira/xeno
+  MIT License.

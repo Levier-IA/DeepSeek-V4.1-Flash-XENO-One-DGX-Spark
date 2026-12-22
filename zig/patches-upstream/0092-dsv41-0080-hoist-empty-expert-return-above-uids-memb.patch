@@ -1,0 +1,31 @@
+From c83f6d9c2bf43382b37a1c63be9cd498f5be95ce Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 14:07:19 +0200
+Subject: [PATCH 092/102] dsv41(0080): hoist empty-expert return above
+ uids/members __ldcg loads in x3ld_epi.cu
+
+---
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index aad6774a..90f15a0c 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -99,11 +99,12 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+     const int cnt = __ldcg(ucount);
++    if (u >= cnt) return;
+     const int e = __ldcg(uids + u);
+     const int m = mtile * 16 + threadIdx.x;
+     const int code = threadIdx.x < 16 && m < maxm ? __ldcg(members + u * maxm + m) : -1;
+     const int first = __ldcg(members + u * maxm + mtile * 16);
+-    if (u >= cnt || first < 0) return;
++    if (first < 0) return;
+ 
+     __shared__ int rows_sh[16];
+     __shared__ int last_sh[16];
+-- 
+2.43.0
+

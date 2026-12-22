@@ -1,0 +1,15 @@
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -576,6 +576,11 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, sigs_path: []const u8, out_path:
+     try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
+     try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
+     const cfg: Config = .{};
++    // Populate output groups 4..o_groups-1 (dense-k2.txt only lists groups 0..3 from TP=2) so world=1 works
++    for (0..43) |layer| for (4..cfg.o_groups) |g| {
++        const first = try std.fmt.allocPrint(a, "L{d}.attn.wo_a.0", .{layer});
++        try w.dense.put(a, try std.fmt.allocPrint(a, "L{d}.attn.wo_a.{d}", .{ layer, g }), try w.k2(first));
++    };
+     // a prefill segment's x3gm instances (per-layer K2 sets): CUDA launches, no Triton variant depends on them
+     for (0..cfg.layers) |L| try w.gm.put(a, @intCast(L), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
+     // DSpark's ingest main_proj (a DSpark block's width; its EXL3 linear is CUDA, as slot_drafts_test.zig sets it)

@@ -1,0 +1,177 @@
+From 68f244eb8d4114dd153ae7722baa89e0db35de91 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:00:06 +0200
+Subject: [PATCH 088/102] server: add zero-fork 5-state hysteresis
+ unified-memory pressure guard
+
+---
+ zig/src/server/openai.zig   |   1 +
+ zig/src/server/pressure.zig | 131 ++++++++++++++++++++++++++++++++++++
+ zig/src/server/root.zig     |   1 +
+ 3 files changed, 133 insertions(+)
+ create mode 100644 zig/src/server/pressure.zig
+
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index ccf02db1..d96697b1 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -133,6 +133,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         if (!srv.config.request_log_replies) request_log.append(cx.a, path, body, request_log.file_limit);
+     };
+     var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
++    try @import("pressure.zig").admit(srv.io, cx);
+     if (is_chat) {
+         const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(cx, body.get("messages"), v.max_images)) orelse body.get("messages") else body.get("messages");
+         input.messages = try messages.normalizeWith(cx, raw_msgs, "system", srv.needs_user_after_tool, srv.media());
+diff --git a/zig/src/server/pressure.zig b/zig/src/server/pressure.zig
+new file mode 100644
+index 00000000..3fd35671
+--- /dev/null
++++ b/zig/src/server/pressure.zig
+@@ -0,0 +1,131 @@
++//! Zero-fork /proc/meminfo 5-state hysteresis unified-memory pressure guard (2x GB10 calibrated).
++const std = @import("std");
++const errors = @import("errors.zig");
++const Cx = errors.Cx;
++
++pub const State = enum(u8) {
++    normal = 0,
++    warn = 1,
++    protect = 2,
++    drain = 3,
++    critical = 4,
++
++    pub fn rejectsNew(self: State) bool {
++        return self == .drain or self == .critical;
++    }
++};
++
++pub const Thresholds = struct {
++    warn_enter_mib: u64 = 3584, // 3.5 GiB
++    warn_exit_mib: u64 = 4096, // 4.0 GiB
++    protect_enter_mib: u64 = 3072, // 3.0 GiB
++    protect_exit_mib: u64 = 3482, // 3.4 GiB
++    drain_enter_mib: u64 = 2458, // 2.4 GiB
++    drain_exit_mib: u64 = 2867, // 2.8 GiB
++    critical_enter_mib: u64 = 2048, // 2.0 GiB
++    critical_exit_mib: u64 = 2458, // 2.4 GiB
++};
++
++/// Pure state transition with asymmetric enter/exit hysteresis bands.
++pub fn transition(cur: State, avail_mib: u64, th: Thresholds) State {
++    // Immediate escalation to the worst breached level.
++    if (avail_mib < th.critical_enter_mib) return .critical;
++    if (avail_mib < th.drain_enter_mib) return if (@intFromEnum(cur) > @intFromEnum(State.drain)) cur else .drain;
++    if (avail_mib < th.protect_enter_mib) return if (@intFromEnum(cur) > @intFromEnum(State.protect)) cur else .protect;
++    if (avail_mib < th.warn_enter_mib) return if (@intFromEnum(cur) > @intFromEnum(State.warn)) cur else .warn;
++
++    // Stepwise / full recovery once above exit hysteresis bands.
++    return switch (cur) {
++        .normal => .normal,
++        .warn => if (avail_mib >= th.warn_exit_mib) .normal else .warn,
++        .protect => if (avail_mib >= th.warn_exit_mib) .normal else if (avail_mib >= th.protect_exit_mib) .warn else .protect,
++        .drain => if (avail_mib >= th.warn_exit_mib) .normal else if (avail_mib >= th.protect_exit_mib) .warn else if (avail_mib >= th.drain_exit_mib) .protect else .drain,
++        .critical => if (avail_mib >= th.warn_exit_mib) .normal else if (avail_mib >= th.protect_exit_mib) .warn else if (avail_mib >= th.drain_exit_mib) .protect else if (avail_mib >= th.critical_exit_mib) .drain else .critical,
++    };
++}
++
++/// Parses `MemAvailable:` from Linux /proc/meminfo text into MiB.
++pub fn parseMemAvailableMib(text: []const u8) ?u64 {
++    var lines = std.mem.splitScalar(u8, text, '\n');
++    while (lines.next()) |line| {
++        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
++        var it = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t\r");
++        const num = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
++        return num / 1024;
++    }
++    return null;
++}
++
++var current_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.normal));
++
++pub fn readMemAvailableMib(io: std.Io) ?u64 {
++    const file = std.Io.Dir.cwd().openFile(io, "/proc/meminfo", .{}) catch return null;
++    defer file.close(io);
++    var buf: [2048]u8 = undefined;
++    var r = file.reader(io, &buf);
++    const slice = r.interface.peekGreedy(buf.len) catch |e| switch (e) {
++        error.EndOfStream => r.interface.buffered(),
++        else => return null,
++    };
++    return parseMemAvailableMib(slice);
++}
++
++/// Admission gate called before video expansion and prefill.
++/// Controlled by TF_DSV41_MEMORY_GUARD (default 1 = enabled).
++pub fn admit(io: std.Io, cx: *Cx) errors.Refused!void {
++    const raw = @import("sys").environment.rawText("TF_DSV41_MEMORY_GUARD");
++    const enabled = if (raw) |v| !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "off")) else true;
++    if (!enabled) return;
++    const avail_mib = readMemAvailableMib(io) orelse return;
++    const prev: State = @enumFromInt(current_state.load(.acquire));
++    const next = transition(prev, avail_mib, .{});
++    if (next != prev) {
++        current_state.store(@intFromEnum(next), .release);
++        std.log.warn("memory pressure guard: {s} -> {s} ({d} MiB available)", .{ @tagName(prev), @tagName(next), avail_mib });
++    }
++    if (next.rejectsNew()) {
++        return cx.wait("memory_pressure", "server under unified-memory pressure ({s}: {d} MiB available); retry shortly", .{ @tagName(next), avail_mib });
++    }
++}
++
++test "pressure: parseMemAvailableMib" {
++    const sample =
++        "MemTotal:       129156280 kB\n" ++
++        "MemFree:          1420000 kB\n" ++
++        "MemAvailable:     4915200 kB\n";
++    try std.testing.expectEqual(@as(?u64, 4800), parseMemAvailableMib(sample));
++    try std.testing.expectEqual(@as(?u64, null), parseMemAvailableMib("MemTotal: 100 kB\n"));
++}
++
++test "pressure: 5-state hysteresis escalation and recovery" {
++    const th: Thresholds = .{};
++    var st: State = .normal;
++    st = transition(st, 5000, th);
++    try std.testing.expectEqual(State.normal, st);
++    st = transition(st, 3500, th);
++    try std.testing.expectEqual(State.warn, st);
++    // Inside warn hysteresis band (3584..4095) stays warn
++    st = transition(st, 3800, th);
++    try std.testing.expectEqual(State.warn, st);
++    st = transition(st, 2900, th);
++    try std.testing.expectEqual(State.protect, st);
++    st = transition(st, 2400, th);
++    try std.testing.expectEqual(State.drain, st);
++    try std.testing.expect(st.rejectsNew());
++    // Inside drain hysteresis band (2458..2866) stays drain
++    st = transition(st, 2600, th);
++    try std.testing.expectEqual(State.drain, st);
++    st = transition(st, 1900, th);
++    try std.testing.expectEqual(State.critical, st);
++    try std.testing.expect(st.rejectsNew());
++    // Recover step-by-step
++    st = transition(st, 2500, th);
++    try std.testing.expectEqual(State.drain, st);
++    st = transition(st, 2900, th);
++    try std.testing.expectEqual(State.protect, st);
++    try std.testing.expect(!st.rejectsNew());
++    st = transition(st, 3500, th);
++    try std.testing.expectEqual(State.warn, st);
++    st = transition(st, 4200, th);
++    try std.testing.expectEqual(State.normal, st);
++}
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 2f8f2adb..ff3a64a9 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -18,6 +18,7 @@ pub const Server = server.Server;
+ pub const Config = server.Config;
+ 
+ test {
++    _ = @import("pressure.zig");
+     _ = @import("cache_flush.zig");
+     _ = @import("qwen4_release_assets_test.zig");
+     _ = @import("qwen4_release_assets.zig");
+-- 
+2.43.0
+

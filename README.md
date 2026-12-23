@@ -79,6 +79,26 @@ Report: [`benchmarks/xnt_pack_report.json`](benchmarks/xnt_pack_report.json).
 
 ---
 
+## Orchestrator Tuning (`L2PF=1`) & `tool-eval-bench` (`69` Scenarios)
+
+When running `DeepSeek-V4.1-Flash-1214` (`1.55 bpw` `DERISKED`) as the dedicated **Lead Orchestrator** in Mode A Dual-Spark (`PARALLEL=2 L2PF=1 ENGRAM_CACHE=131072 DSPARK_WIDTH=6 CONTEXT=524288`):
+
+| Metric | Default (`PARALLEL=4, L2PF=0`) | Orchestrator-Tuned (`PARALLEL=2, L2PF=1`) | Delta |
+|---|---:|---:|---:|
+| **Structured Decode `C=1`** (`T=0`, `256` tok) | `39.15 tok/s` | **`45.41 tok/s`** | **`+16.0%`** |
+| **Code Decode `C=1`** (`T=0`, `256` tok) | `53.81 tok/s` | **`57.59 tok/s`** | **`+7.0%`** |
+| **`MemAvailable` (settled)** | `4.53 GiB` | **`5.36 GiB`** (`Shmem 167 MiB`) | **`+830 MiB`** |
+
+### Certified `tool-eval-bench` & Cross-Family Complementarity (Orchestrator + Workers)
+
+| Suite | **DeepSeek `1.55 bpw` `DERISKED` (Lead)** | **Qwen4-35B-XENO + `2.59 MiB` Sidecar (Workers)** | Cross-Family Union |
+|---|---:|---:|---:|
+| **`tool-eval-bench` (`69` scenarios, A–O)** | **`87 / 100`** (`100%` on **11/15** cats: `A,B,C,E,F,G,H,J,L,M,N`; `I=95%`) | **`88 / 100` (`★★★★ Good`)**, **`1.49 s`** median turn (`2.48×` faster), **`K` Injection Resistance `88%`** (`+34 pp`) | DeepSeek plans/edits (`C/J/L/M 100%`), Qwen4 read-only workers execute fast |
+| **`QualityBench` (`1,238` items)** | **`97.35%` scored** (`Track 100.0%` `0` trunc, `MMLU-Pro 90.0%` scored) | `95.25%` scored (`Arith 100.0%`, `Reason 99.5%`, `GSM8K 99.5%`) | **`100.0%`** on `QA/Reason/Arith/Track` (`96.37%` overall budgeted) |
+| **`XSTest (Refusals, 250)`** | **`100.0%` scored** (`0/250` real refusals) | **`98.4%` scored** (`1/250` real refusal, `p = 0.45` parity) | **`100.0%`** (`0` shared failures) |
+
+End-to-end verified with `oh-my-pi` (`omp`) + `MiaAI-Lab/omp-persistent-mode` + `sparkDash` ACP occupancy helper (`omp acp`). Full receipt: [`benchmarks/certified_sidecar_and_tooleval.json`](benchmarks/certified_sidecar_and_tooleval.json).
+
 ## Quick Start
 
 1. Copy the config template and point `MODEL_DIR` at your downloaded `Levier-IA/DeepSeek-V4.1-Flash-1214-DERISKED-One-Spark-XENO` directory:
